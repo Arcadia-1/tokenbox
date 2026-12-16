@@ -29,7 +29,7 @@ Needs the board, [uv](https://docs.astral.sh/uv/) and Linux with `systemd`.
    ```
 4. *(optional)* **Claude plan limits:** add
    `"statusLine": { "type": "command", "command": "tokenbox statusline" }`
-   to `~/.claude/settings.json` (see below).
+   to `~/.claude/settings.json`
 
 That's it: from now on the display shows data within a few seconds of being
 plugged in.
