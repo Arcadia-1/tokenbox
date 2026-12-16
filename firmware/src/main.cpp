@@ -16,6 +16,8 @@
 #include "TouchDrvCSTXXX.hpp"
 #include "SensorQMI8658.hpp"
 #include "qr_code.h"
+#define XPOWERS_CHIP_AXP2101
+#include "XPowersLib.h"
 
 // ---- board pins (Waveshare pin_config.h) ----
 #define LCD_SDIO0 4
@@ -48,6 +50,8 @@ bool touchOk = false;
 SensorQMI8658 imu;
 bool imuOk = false;
 volatile float lastG = 0;  // latest |accel| in g (diagnostics)
+XPowersAXP2101 pmu;
+bool pmuOk = false;
 volatile uint32_t moveCount = 0;
 volatile float maxDev = 0;
 
@@ -619,6 +623,127 @@ static void flushTask(void *) {
   }
 }
 
+// ---- power (AXP2101 PMU, PWR button) ----
+// On battery, holding PWR opens a "Hold to shut down" popup; keep holding for
+// HOLD_OFF_MS (or tap the popup) and the PMU switches everything off. The PMU
+// powers back on when USB is plugged in, or when PWR is held for its on-time
+// (2 s, the longest it supports); setup() then requires the button to stay
+// down until ~3 s or switches straight back off.
+static const uint32_t POPUP_IN_MS = 250, HOLD_OFF_MS = 2000, POPUP_LINGER_MS = 5000;
+bool pkeyDown = false;
+uint32_t pkeyDownMs = 0, pkeyUpMs = 0;
+bool popupOpen = false;
+float popT = 0;  // popup animation, 0 hidden .. 1 shown
+bool shuttingDown = false;
+
+static bool onBattery() { return pmuOk && !pmu.isVbusIn(); }
+
+static void powerOff() {
+  pmu.clearIrqStatus();
+  pmu.shutdown();
+  for (;;) delay(1000);  // the PMU cuts our power
+}
+
+static void render();
+static void shutdownNow() {
+  shuttingDown = true;
+  render();  // "shutting down" frame
+  delay(600);
+  int cmd = CMD_PANEL_OFF;
+  xQueueSend(flushQ, &cmd, portMAX_DELAY);
+  delay(300);
+  powerOff();
+}
+
+static const int16_t POP_W = 320, POP_H = 200, POP_Y = 140;
+
+static bool inPopup(int16_t x, int16_t y) {
+  return x >= CX - POP_W / 2 && x < CX + POP_W / 2 && y >= POP_Y && y < POP_Y + POP_H;
+}
+
+static void drawPowerPopup() {
+  if (shuttingDown) {
+    gfx->fillScreen(C_BG);
+    text(CX, 250, "shutting down", u8g2_font_helvB18_tr, C_DIM, -1);
+    return;
+  }
+  if (popT < 0.02f) return;
+  float e = popT;
+  const uint16_t card = rgb(0x1C1D21);
+  int16_t x0 = CX - POP_W / 2, y0 = POP_Y + (int16_t)((1 - e) * 70);  // slides up while fading in
+  gfx->fillRoundRect(X(x0), Y(y0), POP_W, POP_H, 24, fade(card, e));
+  gfx->drawRoundRect(X(x0), Y(y0), POP_W, POP_H, 24, fade(rgb(0x3C3F46), e));
+  // power icon
+  int16_t ix = CX, iy = y0 + 54;
+  uint16_t ic = fade(C_BAD, e);
+  for (int r = 18; r <= 21; r++) gfx->drawCircle(X(ix), Y(iy), r, ic);
+  gfx->fillRect(X(ix - 8), Y(iy - 24), 16, 14, fade(card, e));
+  gfx->fillRoundRect(X(ix - 2), Y(iy - 28), 5, 24, 2, ic);
+  text(CX, y0 + 116, "Hold to shut down", u8g2_font_helvB18_tr, fade(C_TEXT, e), -1);
+  text(CX, y0 + 142, "or tap here", u8g2_font_helvR12_tr, fade(C_DIM, e), -1);
+  float p = 0;
+  if (pkeyDown) p = constrain(((int32_t)(millis() - pkeyDownMs) - (int32_t)POPUP_IN_MS) / (float)HOLD_OFF_MS, 0.0f, 1.0f);
+  bar(x0 + 40, y0 + 166, POP_W - 80, 8, p * 100, fade(C_BAD, e));
+}
+
+static void pollPower() {
+  if (!pmuOk || shuttingDown) return;
+  static uint32_t last = 0;
+  if (millis() - last < 30) return;
+  last = millis();
+  pmu.getIrqStatus();
+  bool pressed = pmu.isPekeyNegativeIrq(), released = pmu.isPekeyPositiveIrq();
+  bool vbusChanged = pmu.isVbusInsertIrq() || pmu.isVbusRemoveIrq();
+  pmu.clearIrqStatus();
+  if (pressed) {
+    pkeyDown = true;
+    pkeyDownMs = millis();
+    lastActivityMs = millis();  // also wakes the screen
+    dirty = true;
+    if (onBattery()) popupOpen = true;
+    else showToast("unplug USB to shut down");
+  }
+  if (released) {
+    pkeyDown = false;
+    pkeyUpMs = millis();
+  }
+  if (vbusChanged && popupOpen && !onBattery()) popupOpen = false;  // plugged in: nothing to shut down
+  if (popupOpen && pkeyDown && millis() - pkeyDownMs >= POPUP_IN_MS + HOLD_OFF_MS) shutdownNow();
+  if (popupOpen && !pkeyDown && millis() - pkeyUpMs > POPUP_LINGER_MS) popupOpen = false;
+}
+
+// Returns true while the popup is moving or open (needs frames).
+static bool animPopup(uint32_t dt) {
+  float target = popupOpen ? 1.0f : 0.0f;
+  popT += (target - popT) * min(1.0f, dt / 70.0f);
+  if (fabsf(target - popT) < 0.01f) popT = target;
+  return popupOpen || popT > 0;
+}
+
+static void initPower() {
+  pmuOk = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  if (!pmuOk) return;
+  pmu.setPowerKeyPressOnTime(XPOWERS_POWERON_2S);    // hold to power on (max the PMU supports)
+  pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_10S);  // hardware force-off, well past our 2 s hold
+  pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+  pmu.enableIRQ(XPOWERS_AXP2101_PKEY_POSITIVE_IRQ | XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ |
+                XPOWERS_AXP2101_VBUS_INSERT_IRQ | XPOWERS_AXP2101_VBUS_REMOVE_IRQ);
+  // Powered on by the PWR button (not USB, not a reset/flash)? Then it must
+  // stay held until ~3 s in total, else go straight back off.
+  bool keyBoot = esp_reset_reason() == ESP_RST_POWERON && pmu.isPwronLowOnSource() && !pmu.isVbusIn();
+  pmu.getIrqStatus();
+  bool releasedEarly = pmu.isPekeyPositiveIrq();
+  pmu.clearIrqStatus();
+  if (!keyBoot) return;
+  while (!releasedEarly && millis() < 800) {  // PMU on-time (2 s) + boot + this ≈ 3 s
+    delay(20);
+    pmu.getIrqStatus();
+    releasedEarly = pmu.isPekeyPositiveIrq();
+    pmu.clearIrqStatus();
+  }
+  if (releasedEarly) powerOff();
+}
+
 static void render() {
   xSemaphoreTake(bufFree[drawIdx], portMAX_DELAY);  // wait until this buffer was sent
   gfx = canvases[drawIdx];
@@ -629,6 +754,7 @@ static void render() {
   else if (page == DETAIL) drawDetail();
   else drawToolPage();
   drawToast();
+  drawPowerPopup();
   renderUs = micros() - t0;
   xQueueSend(flushQ, &drawIdx, portMAX_DELAY);
   drawIdx ^= 1;
@@ -722,9 +848,10 @@ static void handleLine(const char *line) {
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  Serial.printf("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u}\n", ntools,
+  Serial.printf("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d}\n", ntools,
                 ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
-                screenOff, (millis() - lastActivityMs) / 1000);
+                screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
+                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1);
   maxDev = 0;
 }
 
@@ -754,6 +881,12 @@ static bool wakeOnly() {
 }
 
 static void onTap(int16_t x, int16_t y) {
+  if (popupOpen) {  // power popup: tap it to shut down, tap elsewhere to dismiss
+    lastActivityMs = millis();
+    if (inPopup(x, y)) shutdownNow();
+    popupOpen = false;
+    return;
+  }
   if (wakeOnly()) return;
   if (y < 72) {
     Serial.println("{\"t\":\"req\"}");  // tap the clock: refresh now
@@ -916,6 +1049,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(BTN_BOOT, INPUT_PULLUP);
   Wire.begin(IIC_SDA, IIC_SCL);
+  initPower();  // first: may switch straight back off (button released before ~3 s)
 
   if (!canvases[0]->begin()) Serial.println("display init failed");
   canvases[1]->begin(GFX_SKIP_OUTPUT_BEGIN);
@@ -964,6 +1098,7 @@ void loop() {
   pollButton();
   pollShake();
   pollMove();
+  pollPower();
 
   static uint32_t lastHello = 0;
   if (!hostOnline() && millis() - lastHello > 5000) {
@@ -996,6 +1131,7 @@ void loop() {
     lastFrame = millis();
     bool was = animating;
     animating = animStep(min<uint32_t>(dt, 100));
+    animating = animPopup(dt) || animating;
     if (animating || was) dirty = true;
   }
 
