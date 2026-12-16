@@ -1,5 +1,7 @@
 # tokenbox
 
+<p align="center"><img src="docs/demo.gif" width="360" alt="tokenbox counting up Claude Code tokens"></p>
+
 Live usage display for **Claude Code**, **Codex** and **OpenCode** on a
 [Waveshare ESP32-S3-Touch-AMOLED-2.16](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-2.16).
 
@@ -18,19 +20,34 @@ activity chart.
 Nothing leaves your machine: the host only reads local files and talks to the
 board over USB.
 
-## Install (host)
+## Setup
 
-Needs [uv](https://docs.astral.sh/uv/) and Linux with systemd.
+Needs the board, [uv](https://docs.astral.sh/uv/) and Linux with systemd.
 
-```sh
-uv tool install git+https://github.com/otoomey/tokenbox
-tokenbox service install      # start at login; waits for the display to be plugged in
-```
+1. **Serial access:** `sudo usermod -aG dialout $USER`, then reboot
+   (logging out is often not enough).
+2. **Flash the board** (plug it in over USB-C):
+   ```sh
+   git clone https://github.com/otoomey/tokenbox && cd tokenbox
+   uv sync
+   mkdir -p backup && uv run esptool --port /dev/ttyACM0 read-flash 0 ALL backup/factory.bin   # optional: keep the factory firmware
+   scripts/flash.sh
+   ```
+3. **Install the host** and start it at login:
+   ```sh
+   uv tool install git+https://github.com/otoomey/tokenbox
+   tokenbox service install
+   ```
+4. *(optional)* **Claude plan limits:** add
+   `"statusLine": { "type": "command", "command": "tokenbox statusline" }`
+   to `~/.claude/settings.json` (see below).
 
-Your user must be in the `dialout` group to talk to the board
-(`sudo usermod -aG dialout $USER`, then reboot; logging out is often not enough).
+That's it: from now on the display shows data within a few seconds of being
+plugged in.
 
-Other commands:
+## Host
+
+Commands:
 
 ```sh
 tokenbox dump                 # print one snapshot as JSON (no board needed)
@@ -61,7 +78,9 @@ Options for `tokenbox run` (also accepted by `tokenbox service install ...`):
 Tools that aren't installed are hidden. "Tokens" on the main page are
 input + output + cache writes; cache reads are only on the detail page.
 
-**Claude plan limits:** Claude Code only exposes the 5 h / weekly percentages
+### Claude plan limits
+
+Claude Code only exposes the 5 h / weekly percentages
 to statusLine commands. Add to `~/.claude/settings.json`:
 
 ```json
@@ -74,21 +93,14 @@ To keep an existing status line, use
 ## Firmware
 
 ```sh
-git clone git@github.com:otoomey/tokenbox.git && cd tokenbox
 uv sync                       # host + PlatformIO + esptool (Python 3.13 via .python-version)
 scripts/flash.sh              # build, flash and boot (pauses the service while flashing)
 scripts/monitor.sh            # serial log without resetting the board
 uv run tokenbox run -v        # run the host from the checkout
+uv run esptool --port /dev/ttyACM0 write-flash 0 backup/factory.bin   # restore the factory firmware
 ```
 
 The first build downloads the ESP32 toolchain (~1 GB, into `~/.platformio`).
-
-Back up the factory firmware before flashing the first time:
-
-```sh
-uv run esptool --port /dev/ttyACM0 read-flash 0 ALL backup/factory.bin
-uv run esptool --port /dev/ttyACM0 write-flash 0 backup/factory.bin   # restore
-```
 
 ### Board notes
 
