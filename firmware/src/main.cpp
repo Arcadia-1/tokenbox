@@ -446,7 +446,10 @@ static void drawWaiting() {
 // Shown when no host is around: a QR code linking to the project, so a fresh
 // board (or one plugged into another machine) explains how to get going.
 static const uint32_t QR_AFTER_OFFLINE_MS = 2UL * 60 * 1000;
-static bool showQrPage() { return !haveData || (!hostOnline() && millis() - lastRxMs > QR_AFTER_OFFLINE_MS); }
+bool qrRequested = false;  // shaken while offline: show the QR right away
+static bool showQrPage() {
+  return !haveData || (!hostOnline() && (qrRequested || millis() - lastRxMs > QR_AFTER_OFFLINE_MS));
+}
 
 static void drawQrPage() {
   if (haveData) drawClock(40);  // "host offline - data from ..." pill
@@ -671,6 +674,7 @@ static void handleLine(const char *line) {
   }
   if (strcmp(type, "usage") != 0) return;
   hostBye = false;
+  qrRequested = false;
   hostNow = doc["now"] | 0U;
   hostNowAtMs = millis();
   tzOff = doc["tz"] | 0;
@@ -894,7 +898,8 @@ static void pollShake() {
   shakeEnergy = 10;  // shake the screen back
   const char *id = ntools ? tools[cur].id : "claude";
   if (!hostOnline()) {
-    showToast("host offline");
+    qrRequested = true;  // no host to launch anything: show how to set one up
+    dirty = true;
     return;
   }
   Serial.printf("{\"t\":\"shake\",\"tool\":\"%s\"}\n", id);
