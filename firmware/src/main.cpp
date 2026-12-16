@@ -276,6 +276,7 @@ static void spawnParticle(uint64_t step, uint16_t colour) {
 }
 
 static uint16_t fade(uint16_t c, float k) {  // k = 1 full colour, 0 black
+  k = constrain(k, 0.0f, 1.0f);
   uint8_t r = ((c >> 11) & 0x1F) * k, g = ((c >> 5) & 0x3F) * k, b = (c & 0x1F) * k;
   return (r << 11) | (g << 5) | b;
 }
@@ -355,8 +356,12 @@ static void drawParticles() {
   uint32_t now = millis();
   for (Particle &p : parts) {
     if (!p.alive) continue;
+    // `now` can be a little later than the animStep that last checked this
+    // particle, so age may pass 1: skip it rather than draw with a negative
+    // fade (which wraps to a random bright colour for one frame).
     float age = (now - p.born) / (float)p.life;
-    float k = age < 0.15f ? 1.0f : 1.0f - (age - 0.15f) / 0.85f;
+    if (age >= 1.0f) continue;
+    float k = age < 0.15f ? 1.0f : constrain(1.0f - (age - 0.15f) / 0.85f, 0.0f, 1.0f);
     text((int16_t)p.x, (int16_t)p.y, p.txt, p.font, fade(mix(C_TEXT, p.colour, min(1.0f, age * 3)), k), -1);
   }
 }
