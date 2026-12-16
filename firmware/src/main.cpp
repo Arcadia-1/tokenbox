@@ -378,7 +378,11 @@ static const int16_t L = 44, R = 436, CX = 240;
 // Host is "online" until it says bye (service stop / shutdown) or misses
 // 2.5 heartbeats (it sends at least every 10 s).
 bool hostBye = false;
-static bool hostOnline() { return haveData && !hostBye && millis() - lastRxMs < 25000; }
+// USB link to the computer (start-of-frame packets seen). Lets the display go
+// offline the moment the cable is pulled (it has a battery) instead of
+// waiting for the heartbeat timeout.
+bool usbPlugged = true;
+static bool hostOnline() { return haveData && usbPlugged && !hostBye && millis() - lastRxMs < 25000; }
 
 static void drawClock(int16_t y) {
   uint32_t now = nowEpoch();
@@ -945,6 +949,16 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t lastUsbCheck = 0;
+  if (millis() - lastUsbCheck > 100) {
+    lastUsbCheck = millis();
+    bool plugged = HWCDC::isPlugged();
+    if (plugged != usbPlugged) {
+      usbPlugged = plugged;
+      if (!plugged) lastActivityMs = millis();  // wake the screen so it is noticed
+      dirty = true;
+    }
+  }
   pollSerial();
   pollTouch();
   pollButton();
