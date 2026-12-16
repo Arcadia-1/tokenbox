@@ -15,6 +15,7 @@
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
 #include "SensorQMI8658.hpp"
+#include "qr_code.h"
 
 // ---- board pins (Waveshare pin_config.h) ----
 #define LCD_SDIO0 4
@@ -442,6 +443,29 @@ static void drawWaiting() {
        C_FAINT, -1);
 }
 
+// Shown when no host is around: a QR code linking to the project, so a fresh
+// board (or one plugged into another machine) explains how to get going.
+static const uint32_t QR_AFTER_OFFLINE_MS = 2UL * 60 * 1000;
+static bool showQrPage() { return !haveData || (!hostOnline() && millis() - lastRxMs > QR_AFTER_OFFLINE_MS); }
+
+static void drawQrPage() {
+  if (haveData) drawClock(40);  // "host offline - data from ..." pill
+  else text(CX, 52, "waiting for host", u8g2_font_helvB18_tr, C_TEXT, -1);
+  text(CX, haveData ? 74 : 80, "install the host app:", u8g2_font_helvR12_tr, C_DIM, -1);
+
+  const int16_t m = 7, quiet = 3;  // px per module, quiet-zone modules
+  const int16_t side = (QR_SIZE + 2 * quiet) * m;
+  const int16_t x0 = CX - side / 2, y0 = 96;
+  gfx->fillRoundRect(X(x0), Y(y0), side, side, 10, RGB565_WHITE);
+  for (int y = 0; y < QR_SIZE; y++)
+    for (int x = 0; x < QR_SIZE; x++)
+      if (QR_BITS[y * QR_ROW_BYTES + x / 8] & (0x80 >> (x % 8)))
+        gfx->fillRect(X(x0 + (quiet + x) * m), Y(y0 + (quiet + y) * m), m, m, RGB565_BLACK);
+
+  text(CX, y0 + side + 34, QR_LABEL, u8g2_font_helvB14_tr, C_TEXT, -1);
+  text(CX, y0 + side + 58, "then: tokenbox service install", u8g2_font_helvR12_tr, C_DIM, -1);
+}
+
 static void drawToolPage() {
   const Tool &t = tools[cur];
   uint16_t tc = toolColour(t.id);
@@ -593,7 +617,8 @@ static void render() {
   gfx = canvases[drawIdx];
   uint32_t t0 = micros();
   gfx->fillScreen(C_BG);
-  if (ntools == 0) drawWaiting();
+  if (showQrPage()) drawQrPage();
+  else if (ntools == 0) drawWaiting();
   else if (page == DETAIL) drawDetail();
   else drawToolPage();
   drawToast();

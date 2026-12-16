@@ -14,7 +14,7 @@ tokenbox = "tokenbox.cli:main"
 
 [dependency-groups]
 # firmware toolchain (scripts/flash.sh); the pinned Arduino platform needs Python <= 3.13
-dev = ["platformio", "esptool"]
+dev = ["platformio", "esptool", "segno"]
 
 [build-system]
 requires = ["hatchling"]

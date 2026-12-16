@@ -15,7 +15,9 @@ activity chart.
 - **Shake** the board to open a terminal with a new session of the tool on
   screen.
 - Dims after 2 min, screen off after 5 min; **tap or pick it up** to wake it.
-- Shows **host offline** when the host stops or goes quiet.
+- Shows **host offline** when the host stops or goes quiet, and a **QR code**
+  to this repo when there's no host at all (fresh board, other computer, or
+  offline for 2 min).
 
 Nothing leaves your machine: the host only reads local files and talks to the
 board over USB.
@@ -96,6 +98,7 @@ To keep an existing status line, use
 uv sync                       # host + PlatformIO + esptool (Python 3.13 via .python-version)
 scripts/flash.sh              # build, flash and boot (pauses the service while flashing)
 scripts/monitor.sh            # serial log without resetting the board
+uv run scripts/gen_qr.py URL  # regenerate the no-host QR code (firmware/src/qr_code.h)
 uv run tokenbox run -v        # run the host from the checkout
 uv run esptool --port /dev/ttyACM0 write-flash 0 backup/factory.bin   # restore the factory firmware
 ```
