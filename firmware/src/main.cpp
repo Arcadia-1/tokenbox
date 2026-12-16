@@ -386,6 +386,7 @@ bool hostBye = false;
 // offline the moment the cable is pulled (it has a battery) instead of
 // waiting for the heartbeat timeout.
 bool usbPlugged = true;
+bool vbusPresent = true;  // USB power (from the PMU, refreshed by pollPower)
 static bool hostOnline() { return haveData && usbPlugged && !hostBye && millis() - lastRxMs < 25000; }
 
 static void drawClock(int16_t y) {
@@ -687,10 +688,18 @@ static void drawPowerPopup() {
 }
 
 static void pollPower() {
-  if (!pmuOk || shuttingDown) return;
-  static uint32_t last = 0;
+  if (!pmuOk) {
+    vbusPresent = usbPlugged;  // no PMU: fall back to the USB data link
+    return;
+  }
+  if (shuttingDown) return;
+  static uint32_t last = 0, lastVbus = 0;
   if (millis() - last < 30) return;
   last = millis();
+  if (millis() - lastVbus > 500) {
+    lastVbus = millis();
+    vbusPresent = pmu.isVbusIn();
+  }
   pmu.getIrqStatus();
   bool pressed = pmu.isPekeyNegativeIrq(), released = pmu.isPekeyPositiveIrq();
   bool vbusChanged = pmu.isVbusInsertIrq() || pmu.isVbusRemoveIrq();
@@ -939,13 +948,16 @@ static void pollButton() {
   was = down;
 }
 
-// Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS.
-// Activity = touch, picking the board up / moving it, BOOT button, new usage.
+// Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS;
+// much sooner on battery. Activity = touch, picking the board up / moving it,
+// BOOT/PWR buttons, new usage.
 static const uint32_t DIM_MS = 2UL * 60 * 1000, OFF_MS = 5UL * 60 * 1000;
+static const uint32_t DIM_BATT_MS = 15UL * 1000, OFF_BATT_MS = 30UL * 1000;
 
 static void updateBrightness() {
   uint32_t idle = millis() - lastActivityMs;
-  if (idle > OFF_MS) {
+  uint32_t dimMs = vbusPresent ? DIM_MS : DIM_BATT_MS, offMs = vbusPresent ? OFF_MS : OFF_BATT_MS;
+  if (idle > offMs) {
     if (!screenOff) {
       screenOff = true;
       int cmd = CMD_PANEL_OFF;
@@ -961,7 +973,7 @@ static void updateBrightness() {
     curBright = 0;
   }
   uint8_t target = BRIGHT_LEVELS[brightIdx];
-  if (idle > DIM_MS) target = min<uint8_t>(target, 40);
+  if (idle > dimMs) target = min<uint8_t>(target, 40);
   if (target != curBright) {
     pendingBright = target;
     dirty = true;  // the flush task applies it with the next frame
