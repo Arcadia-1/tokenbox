@@ -1,0 +1,959 @@
+// tokenbox display firmware
+// Shows Claude Code / Codex / OpenCode usage pushed by `tokenbox run` over USB.
+//
+// Protocol (newline-delimited JSON over USB CDC):
+//   host -> device  {"t":"usage","now":<epoch>,"tz":<offset s>,"tools":[...]}
+//   device -> host  {"t":"hello"} on boot / while waiting, {"t":"req"} on refresh tap
+//
+// Touch: tap a card for details, tap anywhere on the detail page to go back.
+// BOOT button cycles brightness. The screen dims when idle and the content
+// drifts by a few pixels to limit AMOLED burn-in.
+#include <Arduino.h>
+#include <Wire.h>
+#include <ArduinoJson.h>
+#include <U8g2lib.h>
+#include "Arduino_GFX_Library.h"
+#include "TouchDrvCSTXXX.hpp"
+#include "SensorQMI8658.hpp"
+
+// ---- board pins (Waveshare pin_config.h) ----
+#define LCD_SDIO0 4
+#define LCD_SDIO1 5
+#define LCD_SDIO2 6
+#define LCD_SDIO3 7
+#define LCD_SCLK 38
+#define LCD_RESET 39
+#define LCD_CS 12
+#define LCD_W 480
+#define LCD_H 480
+#define IIC_SDA 15
+#define IIC_SCL 14
+#define TP_INT 11
+#define TP_RST 40
+#define BTN_BOOT 0
+
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_W, LCD_H, 0, 0, 0, 0);
+// Two framebuffers (PSRAM): core 1 draws into one while core 0 pushes the
+// other to the panel, so drawing and the ~45 ms QSPI transfer overlap.
+Arduino_Canvas *canvases[2] = {new Arduino_Canvas(LCD_W, LCD_H, panel), new Arduino_Canvas(LCD_W, LCD_H, panel)};
+Arduino_Canvas *gfx = canvases[0];  // current draw target
+QueueHandle_t flushQ;
+SemaphoreHandle_t bufFree[2];
+volatile int pendingBright = -1;  // applied by the flush task (it owns the bus)
+int drawIdx = 0;
+TouchDrvCST92xx touch;
+bool touchOk = false;
+SensorQMI8658 imu;
+bool imuOk = false;
+volatile float lastG = 0;  // latest |accel| in g (diagnostics)
+volatile uint32_t moveCount = 0;
+volatile float maxDev = 0;
+
+// ---- colours ----
+static inline uint16_t rgb(uint32_t hex) {
+  return ((hex >> 8) & 0xF800) | ((hex >> 5) & 0x07E0) | ((hex >> 3) & 0x001F);
+}
+const uint16_t C_BG = 0x0000;
+const uint16_t C_CARD = rgb(0x111214);
+const uint16_t C_TRACK = rgb(0x2A2C30);
+const uint16_t C_TEXT = rgb(0xF2F2F2);
+const uint16_t C_DIM = rgb(0x8A8F98);
+const uint16_t C_FAINT = rgb(0x4A4E55);
+const uint16_t C_OK = rgb(0x4CC38A);
+const uint16_t C_WARN = rgb(0xE8B04A);
+const uint16_t C_BAD = rgb(0xE5534B);
+
+static uint16_t toolColour(const char *id) {
+  if (!strcmp(id, "claude")) return rgb(0xD97757);
+  if (!strcmp(id, "codex")) return rgb(0x7FA8F5);
+  if (!strcmp(id, "opencode")) return rgb(0xF2C14E);
+  return C_TEXT;
+}
+
+// ---- data model ----
+struct Sum {
+  uint64_t in = 0, out = 0, cr = 0, cw = 0;
+  uint32_t n = 0;
+  uint64_t fresh() const { return in + out + cw; }
+};
+struct Limit {
+  char label[8] = "";
+  float pct = 0;
+  uint32_t reset = 0;
+};
+struct Tool {
+  char id[12] = "", name[20] = "", model[24] = "";
+  bool ok = false;
+  Sum h5, today, d7;
+  uint32_t hist[24] = {0};
+  Limit lim[3];
+  int nlim = 0;
+  uint32_t last = 0;
+};
+
+const int MAX_TOOLS = 3;
+Tool tools[MAX_TOOLS];
+int ntools = 0;
+uint32_t hostNow = 0, hostNowAtMs = 0, lastRxMs = 0;
+int32_t tzOff = 0;
+bool haveData = false;
+
+enum Page { TOOL, DETAIL };
+Page page = TOOL;
+int cur = 0;  // index of the tool on screen
+uint32_t pageSinceMs = 0;
+
+const uint8_t BRIGHT_LEVELS[] = {255, 180, 110, 50};
+int brightIdx = 1;
+uint8_t curBright = 0;
+uint32_t lastActivityMs = 0;
+uint64_t lastTotal = 0;
+int driftX = 0, driftY = 0;
+int16_t slideX = 0;  // page-switch animation offset
+uint32_t lastDriftMs = 0;
+bool dirty = true;
+bool screenOff = false;  // panel off after OFF_MS idle
+
+static uint32_t nowEpoch() { return hostNow ? hostNow + (millis() - hostNowAtMs) / 1000 : 0; }
+
+// ---- formatting ----
+static void fmtTokens(uint64_t v, char *buf, size_t n) {
+  if (v < 1000) snprintf(buf, n, "%u", (unsigned)v);
+  else if (v < 10000) snprintf(buf, n, "%.1fk", v / 1e3);
+  else if (v < 1000000) snprintf(buf, n, "%uk", (unsigned)(v / 1000));
+  else if (v < 10000000) snprintf(buf, n, "%.2fM", v / 1e6);
+  else if (v < 1000000000) snprintf(buf, n, "%.1fM", v / 1e6);
+  else snprintf(buf, n, "%.2fB", v / 1e9);
+}
+
+static void fmtDuration(int32_t s, char *buf, size_t n) {
+  if (s <= 0) { snprintf(buf, n, "now"); return; }
+  if (s < 3600) snprintf(buf, n, "%dm", (int)(s / 60));
+  else if (s < 86400) snprintf(buf, n, "%dh%02dm", (int)(s / 3600), (int)(s % 3600 / 60));
+  else snprintf(buf, n, "%dd%dh", (int)(s / 86400), (int)(s % 86400 / 3600));
+}
+
+static void fmtAgo(uint32_t ts, char *buf, size_t n) {
+  uint32_t now = nowEpoch();
+  if (!ts || !now) { snprintf(buf, n, "-"); return; }
+  int32_t d = now > ts ? now - ts : 0;
+  if (d < 60) snprintf(buf, n, "just now");
+  else { char t[16]; fmtDuration(d, t, sizeof t); snprintf(buf, n, "%s ago", t); }
+}
+
+// ---- drawing helpers (all coordinates go through the burn-in drift) ----
+static int16_t shakeOffX(), shakeOffY();
+static int16_t X(int16_t x) { return x + driftX + slideX + shakeOffX(); }
+static int16_t Y(int16_t y) { return y + driftY + shakeOffY(); }
+
+static int16_t textW(const char *s) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  gfx->getTextBounds(s, 0, 100, &x1, &y1, &w, &h);
+  return w;
+}
+
+static void text(int16_t x, int16_t y, const char *s, const uint8_t *font, uint16_t c, int align = 0) {
+  gfx->setFont(font);
+  gfx->setTextColor(c);
+  if (align) {
+    int16_t w = textW(s);
+    x -= (align > 0) ? w : w / 2;  // align: 1 = right, -1 = centre
+  }
+  gfx->setCursor(X(x), Y(y));
+  gfx->print(s);
+}
+
+static uint16_t pctColour(float p) { return p < 50 ? C_OK : p < 80 ? C_WARN : C_BAD; }
+
+static void bar(int16_t x, int16_t y, int16_t w, int16_t h, float pct, uint16_t c) {
+  gfx->fillRoundRect(X(x), Y(y), w, h, h / 2, C_TRACK);
+  int16_t fw = constrain((int)(w * pct / 100.0f), 0, w);
+  if (fw > 0) gfx->fillRoundRect(X(x), Y(y), max<int16_t>(fw, h), h, h / 2, c);
+}
+
+static void sparkline(int16_t x, int16_t y, int16_t w, int16_t h, const uint32_t *hist, uint16_t c) {
+  uint32_t mx = 1;
+  for (int i = 0; i < 24; i++) mx = max(mx, hist[i]);
+  int16_t bw = w / 24;
+  for (int i = 0; i < 24; i++) {
+    int16_t bh = hist[i] ? max<int16_t>(2, (int)((uint64_t)hist[i] * h / mx)) : 1;
+    gfx->fillRect(X(x + i * bw), Y(y + h - bh), bw - 2, bh, hist[i] ? c : C_TRACK);
+  }
+}
+
+// ---- animation ----
+// The host only knows totals per finished response, so a jump of N tokens is
+// played back as a stream: the counter ticks up in small steps over ~2.5 s,
+// each step throws off a "+N" that flies away, and the page shakes with the
+// flow rate.
+struct Anim {
+  char id[12] = "";
+  double shown = 0;     // value currently displayed for "today"
+  uint64_t target = 0;  // latest value from the host
+  double burst = 0;     // gap to cover when the latest data arrived
+  float flow = 0;       // tokens/s of the most recent step (drives shake)
+  uint32_t lastStepMs = 0;
+  float energy = 0;  // 0..1, drives shake / glow / dot pulse
+  bool init = false;
+};
+Anim anims[MAX_TOOLS];
+
+static Anim &animFor(const char *id) {
+  for (Anim &a : anims)
+    if (a.init && !strcmp(a.id, id)) return a;
+  for (Anim &a : anims)
+    if (!a.init) {
+      strcpy(a.id, id);
+      return a;
+    }
+  return anims[0];
+}
+
+// Ease-out playback: every STEP_MS the counter covers EASE_K of the remaining
+// gap (fast at first, slowing as it closes in), but at least MIN_STEP_FRAC of
+// the burst so the tail does not crawl. ~2 s for any burst size.
+static const uint32_t STEP_MS = 60;
+static const double EASE_K = 0.09, MIN_STEP_FRAC = 0.012;
+
+static void animSetTarget(const char *id, uint64_t target) {
+  Anim &a = animFor(id);
+  if (!a.init || target < a.shown || target - a.shown > 50e6) {
+    a.shown = target;  // first data, day rollover or huge catch-up: no animation
+  } else if (target > a.target) {
+    a.burst = target - a.shown;  // a new burst restarts the curve from fast
+    a.lastStepMs = millis() - STEP_MS;  // start right away
+  }
+  a.init = true;
+  a.target = target;
+}
+
+static uint64_t animShown(const char *id, uint64_t fallback) {
+  for (Anim &a : anims)
+    if (a.init && !strcmp(a.id, id)) return (uint64_t)a.shown;
+  return fallback;
+}
+static float animEnergy(const char *id) {
+  for (Anim &a : anims)
+    if (a.init && !strcmp(a.id, id)) return a.energy;
+  return 0;
+}
+
+struct Particle {
+  float x, y, vx, vy;  // px, px/ms
+  uint32_t born = 0, life = 0;
+  char txt[12];
+  uint16_t colour;
+  const uint8_t *font;
+  bool alive = false;
+};
+Particle parts[48];
+float shakeEnergy = 0;  // energy of the tool on screen
+int16_t shakeX = 0, shakeY = 0;
+
+static void spawnParticle(uint64_t step, uint16_t colour) {
+  Particle *p = nullptr;
+  uint32_t oldest = UINT32_MAX;
+  for (Particle &q : parts) {
+    if (!q.alive) { p = &q; break; }
+    if (q.born < oldest) { oldest = q.born; p = &q; }  // recycle the oldest
+  }
+  char n[10];
+  fmtTokens(step, n, sizeof n);
+  snprintf(p->txt, sizeof p->txt, "+%s", n);
+  p->x = 240 + random(-90, 91);
+  p->y = 176 + random(-20, 21);
+  float ang = random(-60, 61) * DEG_TO_RAD;  // mostly upwards
+  float spd = 0.10f + random(0, 100) / 1000.0f;
+  p->vx = sinf(ang) * spd * 1.6f;
+  p->vy = -cosf(ang) * spd;
+  p->born = millis();
+  p->life = 700 + random(0, 500);
+  p->colour = colour;
+  p->font = step >= 10000 ? u8g2_font_helvB24_tr : step >= 1000 ? u8g2_font_helvB18_tr : u8g2_font_helvB14_tr;
+  p->alive = true;
+}
+
+static uint16_t fade(uint16_t c, float k) {  // k = 1 full colour, 0 black
+  uint8_t r = ((c >> 11) & 0x1F) * k, g = ((c >> 5) & 0x3F) * k, b = (c & 0x1F) * k;
+  return (r << 11) | (g << 5) | b;
+}
+
+static uint16_t mix(uint16_t a, uint16_t b, float k) {  // k = 0 -> a, 1 -> b
+  uint8_t r = ((a >> 11) & 0x1F) * (1 - k) + ((b >> 11) & 0x1F) * k;
+  uint8_t g = ((a >> 5) & 0x3F) * (1 - k) + ((b >> 5) & 0x3F) * k;
+  uint8_t bl = (a & 0x1F) * (1 - k) + (b & 0x1F) * k;
+  return (r << 11) | (g << 5) | bl;
+}
+
+// Advance counters, particles and shake. Returns true while anything moves.
+static bool animStep(uint32_t dtMs) {
+  bool busy = false;
+  uint32_t now = millis();
+  for (int i = 0; i < MAX_TOOLS; i++) {
+    Anim &a = anims[i];
+    if (!a.init) continue;
+    if (a.shown < a.target && now - a.lastStepMs >= STEP_MS) {
+      uint32_t el = now - a.lastStepMs;
+      a.lastStepMs = now;
+      double rem = a.target - a.shown;
+      double minStep = max(1.0, a.burst * MIN_STEP_FRAC);
+      // ease out, with a little jitter so it looks like a real stream
+      double step = max(minStep, rem * EASE_K * (0.7 + random(0, 600) / 1000.0));
+      if (rem - step < minStep) step = rem;  // finish instead of a crawling tail
+      step = floor(min(step, rem) + 0.5);
+      if (step < 1) step = rem;
+      a.shown += step;
+      a.flow = step * 1000.0 / max<uint32_t>(el, 1);
+      a.energy = max(a.energy, min(1.0f, 0.25f + a.flow / 20000.0f));
+      bool onScreen = page == TOOL && cur < ntools && !strcmp(tools[cur].id, a.id);
+      if (onScreen) {
+        // more labels while the gap is large: 3 at the start, 1 near the end
+        int n = 1 + (int)min(2.0, 3.0 * rem / max(a.burst, 1.0));
+        uint64_t each = (uint64_t)step / n;
+        for (int k = 0; k < n; k++)
+          spawnParticle(k == n - 1 ? (uint64_t)step - each * (n - 1) : each, toolColour(a.id));
+      }
+      if (a.shown >= a.target) {
+        a.shown = a.target;
+        a.flow = 0;
+      }
+    }
+    if (a.shown < a.target) busy = true;
+    a.energy *= powf(0.996f, dtMs);  // ~1/e in 250 ms
+    if (a.energy > 0.01f) busy = true;
+    else a.energy = 0;
+  }
+  for (Particle &p : parts) {
+    if (!p.alive) continue;
+    if (now - p.born >= p.life) { p.alive = false; continue; }
+    p.x += p.vx * dtMs;
+    p.y += p.vy * dtMs;
+    p.vy += 0.00002f * dtMs;  // a little drag back down
+    busy = true;
+  }
+  // Shake strength follows the token rate of the tool on screen:
+  // ~1 px per SHAKE_TOK_PER_PX tokens/s, capped at SHAKE_MAX_PX.
+  const float SHAKE_TOK_PER_PX = 1500, SHAKE_MAX_PX = 10;
+  float want = 0;
+  if (ntools && page == TOOL)
+    for (Anim &a : anims)
+      if (a.init && !strcmp(a.id, tools[cur].id) && a.shown < a.target)
+        want = min(SHAKE_MAX_PX, a.flow / SHAKE_TOK_PER_PX);  // current step, not the burst
+  // jump up instantly, settle smoothly (~150 ms)
+  shakeEnergy = max(want, shakeEnergy * powf(0.993f, dtMs));
+  if (shakeEnergy < 0.3f) shakeEnergy = 0;
+  else busy = true;
+  float amp = shakeEnergy;
+  shakeX = amp ? (int)roundf((random(-1000, 1001) / 1000.0f) * amp) : 0;
+  shakeY = amp ? (int)roundf((random(-1000, 1001) / 1000.0f) * amp) : 0;
+  return busy;
+}
+
+static void drawParticles() {
+  uint32_t now = millis();
+  for (Particle &p : parts) {
+    if (!p.alive) continue;
+    float age = (now - p.born) / (float)p.life;
+    float k = age < 0.15f ? 1.0f : 1.0f - (age - 0.15f) / 0.85f;
+    text((int16_t)p.x, (int16_t)p.y, p.txt, p.font, fade(mix(C_TEXT, p.colour, min(1.0f, age * 3)), k), -1);
+  }
+}
+
+static int16_t shakeOffX() { return shakeX; }
+static int16_t shakeOffY() { return shakeY; }
+
+// ---- pages ----
+// The panel has rounded corners: keep content inside x/y 40..440 near the
+// top and bottom edges; the middle rows can use a little more width.
+static const int16_t L = 44, R = 436, CX = 240;
+
+// Host is "online" until it says bye (service stop / shutdown) or misses
+// 2.5 heartbeats (it sends at least every 10 s).
+bool hostBye = false;
+static bool hostOnline() { return haveData && !hostBye && millis() - lastRxMs < 25000; }
+
+static void drawClock(int16_t y) {
+  uint32_t now = nowEpoch();
+  if (haveData && !hostOnline()) {  // replace the clock with an offline banner
+    char ago[16], msg[48];
+    fmtDuration((millis() - lastRxMs) / 1000, ago, sizeof ago);
+    snprintf(msg, sizeof msg, "host offline  -  data from %s ago", (millis() - lastRxMs) < 60000 ? "<1m" : ago);
+    gfx->setFont(u8g2_font_helvB12_tr);
+    int16_t w = textW(msg);
+    gfx->fillRoundRect(X(CX - w / 2 - 26), Y(y - 18), w + 40, 26, 13, rgb(0x3A1412));
+    gfx->fillCircle(X(CX - w / 2 - 10), Y(y - 5), 5, C_BAD);
+    text(CX + 8, y, msg, u8g2_font_helvB12_tr, rgb(0xF0A49E), -1);
+    return;
+  }
+  uint16_t dot = hostOnline() ? C_OK : C_BAD;
+  char buf[16] = "--:--";
+  if (now) {
+    time_t lt = (time_t)(now + tzOff);
+    struct tm tmv;
+    gmtime_r(&lt, &tmv);
+    snprintf(buf, sizeof buf, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+  }
+  gfx->setFont(u8g2_font_helvB12_tr);
+  int16_t w = textW(buf);
+  text(CX - 7, y, buf, u8g2_font_helvB12_tr, C_DIM, -1);
+  gfx->fillCircle(X(CX - 7 + w / 2 + 12), Y(y - 6), 4, dot);
+}
+
+// Page indicator: fixed in place (it does not slide or shake with the page);
+// on a swipe the highlight glides to the new slot and changes colour.
+int dotFrom = 0;      // slot the highlight is leaving
+float dotT = 1.0f;    // 0 = at dotFrom, 1 = at cur
+
+static void drawDots(int16_t y) {
+  if (ntools < 2) return;
+  const int16_t gap = 22, x0 = CX - (ntools - 1) * gap / 2;
+  y += driftY;  // burn-in drift only
+  for (int i = 0; i < ntools; i++) {
+    float e = animEnergy(tools[i].id);
+    uint16_t c = e > 0.05f && i != cur ? fade(toolColour(tools[i].id), 0.4f + e * 0.6f) : C_FAINT;
+    gfx->fillCircle(x0 + i * gap + driftX, y, 3 + (i != cur ? (int)(e * 3) : 0), c);
+  }
+  int from = constrain(dotFrom, 0, ntools - 1);
+  float t = dotT * dotT * (3 - 2 * dotT);  // ease in-out
+  int16_t hx = x0 + gap * (from + (cur - from) * t) + driftX;
+  uint16_t hc = mix(toolColour(tools[from].id), toolColour(tools[cur].id), t);
+  gfx->fillRoundRect(hx - 10, y - 4, 20, 8, 4, hc);
+}
+
+static void drawTitle(const Tool &t, int16_t y) {
+  uint16_t tc = toolColour(t.id);
+  gfx->setFont(u8g2_font_helvB24_tr);
+  int16_t w = textW(t.name);
+  gfx->fillCircle(X(CX - w / 2 - 6), Y(y - 10), 7, tc);
+  text(CX + 10, y, t.name, u8g2_font_helvB24_tr, C_TEXT, -1);
+}
+
+static void drawWaiting() {
+  drawClock(52);
+  text(CX, 230, haveData ? "no tools found" : "waiting for host...", u8g2_font_helvB18_tr, C_DIM, -1);
+  text(CX, 264, haveData ? "no Claude Code / Codex / OpenCode data" : "run:  tokenbox run", u8g2_font_helvR14_tr,
+       C_FAINT, -1);
+}
+
+static void drawToolPage() {
+  const Tool &t = tools[cur];
+  uint16_t tc = toolColour(t.id);
+  char buf[48], a[16], b[16];
+  uint32_t now = nowEpoch();
+
+  drawClock(52);
+  drawTitle(t, 104);
+  if (t.model[0]) text(CX, 132, t.model, u8g2_font_helvR14_tr, C_DIM, -1);
+
+  // hero: tokens today
+  uint64_t shown = animShown(t.id, t.today.fresh());
+  uint64_t lag = t.today.fresh() > shown ? t.today.fresh() - shown : 0;  // not yet played back
+  float e = animEnergy(t.id);
+  fmtTokens(shown, buf, sizeof buf);
+  text(CX, 216, buf, u8g2_font_logisoso58_tr, !hostOnline() ? C_DIM : shown ? mix(C_TEXT, tc, min(1.0f, e * 1.5f)) : C_FAINT, -1);
+  text(CX, 244, "tokens today", u8g2_font_helvR14_tr, C_DIM, -1);
+  fmtTokens(t.h5.fresh() - min(lag, t.h5.fresh()), a, sizeof a);
+  fmtTokens(t.d7.fresh() - min(lag, t.d7.fresh()), b, sizeof b);
+  snprintf(buf, sizeof buf, "5h  %s        7d  %s", a, b);
+  text(CX, 276, buf, u8g2_font_helvB14_tr, C_TEXT, -1);
+
+  // plan limits
+  const int16_t lx = 40, lw = 400;
+  if (t.nlim == 0) {
+    text(CX, 322, "no plan limit data", u8g2_font_helvR12_tr, C_FAINT, -1);
+  }
+  for (int k = 0; k < min(t.nlim, 2); k++) {
+    const Limit &l = t.lim[k];
+    int16_t ly = 296 + k * 38;
+    snprintf(buf, sizeof buf, "%s  %.0f%%", l.label, l.pct);
+    text(lx, ly + 14, buf, u8g2_font_helvB12_tr, C_TEXT);
+    if (l.reset && now) {
+      char d[16];
+      fmtDuration((int32_t)l.reset - (int32_t)now, d, sizeof d);
+      snprintf(a, sizeof a, "resets %s", d);
+      text(lx + lw, ly + 14, a, u8g2_font_helvR12_tr, C_DIM, 1);
+    }
+    bar(lx, ly + 20, lw, 10, l.pct, pctColour(l.pct));
+  }
+
+  // last 24h
+  sparkline(60, 380, 360, 40, t.hist, tc);
+  drawDots(452);
+  drawParticles();
+}
+
+static void drawDetail() {
+  const Tool &t = tools[cur];
+  uint16_t tc = toolColour(t.id);
+  char buf[48], a[16];
+  uint32_t now = nowEpoch();
+
+  if (!hostOnline()) drawClock(34);
+  drawTitle(t, 66);
+  if (t.model[0]) text(CX, 92, t.model, u8g2_font_helvR12_tr, C_DIM, -1);
+
+  // table: rows = windows, cols = input/output/cache rd/cache wr/requests
+  const int16_t cx[] = {178, 244, 316, 388, 444};
+  const char *hdr[] = {"in", "out", "c.read", "c.write", "reqs"};
+  for (int c = 0; c < 5; c++) text(cx[c], 128, hdr[c], u8g2_font_helvR12_tr, C_DIM, 1);
+  const Sum *rows[] = {&t.h5, &t.today, &t.d7};
+  const char *rn[] = {"5 hours", "today", "7 days"};
+  for (int r = 0; r < 3; r++) {
+    int16_t y = 158 + r * 30;
+    text(36, y, rn[r], u8g2_font_helvB14_tr, C_TEXT);
+    uint64_t v[] = {rows[r]->in, rows[r]->out, rows[r]->cr, rows[r]->cw, rows[r]->n};
+    for (int c = 0; c < 5; c++) {
+      fmtTokens(v[c], a, sizeof a);
+      text(cx[c], y, a, u8g2_font_helvR14_tr, C_TEXT, 1);
+    }
+  }
+
+  // limits with reset times
+  int16_t y = 236;
+  if (t.nlim == 0) {
+    text(CX, y + 16, !strcmp(t.id, "claude") ? "no limit data: set up tokenbox statusline" : "no limit data",
+         u8g2_font_helvR12_tr, C_FAINT, -1);
+    y += 34;
+  }
+  for (int k = 0; k < min(t.nlim, 2); k++) {
+    const Limit &l = t.lim[k];
+    snprintf(buf, sizeof buf, "%s limit  %.1f%%", l.label, l.pct);
+    text(40, y + 16, buf, u8g2_font_helvB14_tr, C_TEXT);
+    if (l.reset && now) {
+      char d[16];
+      fmtDuration((int32_t)l.reset - (int32_t)now, d, sizeof d);
+      snprintf(buf, sizeof buf, "resets in %s", d);
+      text(440, y + 16, buf, u8g2_font_helvR12_tr, C_DIM, 1);
+    }
+    bar(40, y + 24, 400, 10, l.pct, pctColour(l.pct));
+    y += 46;
+  }
+
+  // 24h histogram
+  int16_t hy = max<int16_t>(y + 14, 344);
+  sparkline(48, hy, 384, 412 - hy, t.hist, tc);
+  text(48, 430, "-24h", u8g2_font_helvR10_tr, C_FAINT);
+  text(432, 430, "now", u8g2_font_helvR10_tr, C_FAINT, 1);
+  fmtAgo(t.last, a, sizeof a);
+  snprintf(buf, sizeof buf, "last activity %s", a);
+  text(CX, 430, buf, u8g2_font_helvR10_tr, C_DIM, -1);
+  drawDots(452);
+}
+
+// ---- toast (short message pill, e.g. after a shake) ----
+char toastMsg[48] = "";
+uint32_t toastUntil = 0;
+static void showToast(const char *msg, uint32_t ms = 2500) {
+  strncpy(toastMsg, msg, sizeof toastMsg - 1);
+  toastMsg[sizeof toastMsg - 1] = 0;
+  toastUntil = millis() + ms;
+  dirty = true;
+}
+static void drawToast() {
+  if (!toastMsg[0] || (int32_t)(toastUntil - millis()) <= 0) return;
+  gfx->setFont(u8g2_font_helvB18_tr);
+  int16_t w = textW(toastMsg);
+  gfx->fillRoundRect(X(240 - w / 2 - 22), Y(352), w + 44, 44, 22, rgb(0x26282C));
+  text(240, 382, toastMsg, u8g2_font_helvB18_tr, C_TEXT, -1);
+}
+
+volatile uint32_t renderUs = 0, flushUs = 0, frames = 0;
+
+// Flush-queue items: 0/1 = framebuffer to send, CMD_* = panel power.
+static const int CMD_PANEL_OFF = 10, CMD_PANEL_ON = 11;
+
+static void flushTask(void *) {
+  for (;;) {
+    int k;
+    xQueueReceive(flushQ, &k, portMAX_DELAY);
+    if (k == CMD_PANEL_OFF) { panel->setBrightness(0); panel->displayOff(); continue; }
+    if (k == CMD_PANEL_ON) { panel->displayOn(); continue; }
+    if (pendingBright >= 0) {
+      panel->setBrightness(pendingBright);
+      pendingBright = -1;
+    }
+    uint32_t t = micros();
+    canvases[k]->flush();
+    flushUs = micros() - t;
+    frames++;
+    xSemaphoreGive(bufFree[k]);
+    vTaskDelay(1);  // the QSPI driver busy-waits; let IDLE0 feed the task watchdog
+  }
+}
+
+static void render() {
+  xSemaphoreTake(bufFree[drawIdx], portMAX_DELAY);  // wait until this buffer was sent
+  gfx = canvases[drawIdx];
+  uint32_t t0 = micros();
+  gfx->fillScreen(C_BG);
+  if (ntools == 0) drawWaiting();
+  else if (page == DETAIL) drawDetail();
+  else drawToolPage();
+  drawToast();
+  renderUs = micros() - t0;
+  xQueueSend(flushQ, &drawIdx, portMAX_DELAY);
+  drawIdx ^= 1;
+}
+
+// Slide the newly selected page in from the side (dir = +1: from the right).
+static void slideIn(int dir) {
+  const int16_t steps[] = {300, 170, 90, 40, 12};
+  const float dots[] = {0.25f, 0.5f, 0.72f, 0.88f, 0.96f};
+  for (int k = 0; k < 5; k++) {
+    slideX = dir * steps[k];
+    dotT = dots[k];
+    render();
+  }
+  slideX = 0;
+  dotT = 1.0f;
+}
+
+// ---- protocol ----
+static void copyStr(char *dst, size_t n, JsonVariantConst v) {
+  const char *s = v | "";
+  strncpy(dst, s, n - 1);
+  dst[n - 1] = 0;
+}
+
+static void readSum(Sum &s, JsonObjectConst o) {
+  s.in = o["in"] | 0ULL;
+  s.out = o["out"] | 0ULL;
+  s.cr = o["cr"] | 0ULL;
+  s.cw = o["cw"] | 0ULL;
+  s.n = o["n"] | 0U;
+}
+
+static void handleLine(const char *line) {
+  JsonDocument doc;
+  if (deserializeJson(doc, line)) return;
+  const char *type = doc["t"] | "";
+  if (!strcmp(type, "bye")) {
+    hostBye = true;
+    lastActivityMs = millis();  // wake the screen so it is noticed
+    dirty = true;
+    return;
+  }
+  if (!strcmp(type, "toast")) {
+    showToast(doc["msg"] | "");
+    return;
+  }
+  if (strcmp(type, "usage") != 0) return;
+  hostBye = false;
+  hostNow = doc["now"] | 0U;
+  hostNowAtMs = millis();
+  tzOff = doc["tz"] | 0;
+  JsonArrayConst arr = doc["tools"];
+  char curId[12];
+  strcpy(curId, ntools ? tools[cur].id : "");
+  ntools = 0;
+  uint64_t total = 0;
+  for (JsonObjectConst o : arr) {
+    if (ntools >= MAX_TOOLS) break;
+    if (!(o["ok"] | false)) continue;  // hide tools not found on the host
+    Tool &t = tools[ntools++];
+    copyStr(t.id, sizeof t.id, o["id"]);
+    copyStr(t.name, sizeof t.name, o["name"]);
+    copyStr(t.model, sizeof t.model, o["model"]);
+    t.ok = o["ok"] | false;
+    readSum(t.h5, o["h5"]);
+    readSum(t.today, o["today"]);
+    readSum(t.d7, o["d7"]);
+    JsonArrayConst h = o["hist"];
+    for (int i = 0; i < 24; i++) t.hist[i] = h[i] | 0U;
+    t.nlim = 0;
+    for (JsonObjectConst l : o["limits"].as<JsonArrayConst>()) {
+      if (t.nlim >= 3) break;
+      Limit &L = t.lim[t.nlim++];
+      copyStr(L.label, sizeof L.label, l["label"]);
+      L.pct = l["pct"] | 0.0f;
+      L.reset = l["reset"] | 0U;
+    }
+    t.last = o["last"] | 0U;
+    total += t.d7.fresh() + t.d7.cr;
+  }
+  for (int i = 0; i < ntools; i++) animSetTarget(tools[i].id, tools[i].today.fresh());
+  cur = 0;  // stay on the same tool if it is still listed
+  for (int i = 0; i < ntools; i++)
+    if (!strcmp(tools[i].id, curId)) cur = i;
+  if (total != lastTotal) {  // new usage counts as activity (wakes the screen)
+    if (haveData) lastActivityMs = millis();
+    lastTotal = total;
+  }
+  haveData = true;
+  lastRxMs = millis();
+  dirty = true;
+  Serial.printf("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u}\n", ntools,
+                ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
+                screenOff, (millis() - lastActivityMs) / 1000);
+  maxDev = 0;
+}
+
+static void pollSerial() {
+  static char buf[8192];
+  static size_t len = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      buf[len] = 0;
+      if (len) handleLine(buf);
+      len = 0;
+    } else if (len < sizeof buf - 1) {
+      buf[len++] = c;
+    } else {
+      len = 0;  // overlong line, drop
+    }
+  }
+}
+
+// ---- input ----
+static bool wakeOnly() {
+  bool dimmed = curBright < BRIGHT_LEVELS[brightIdx];
+  lastActivityMs = millis();
+  if (dimmed) dirty = true;
+  return dimmed;  // the first touch on a dimmed screen only wakes it
+}
+
+static void onTap(int16_t x, int16_t y) {
+  if (wakeOnly()) return;
+  if (y < 72) {
+    Serial.println("{\"t\":\"req\"}");  // tap the clock: refresh now
+  } else if (ntools) {
+    page = page == DETAIL ? TOOL : DETAIL;
+    pageSinceMs = millis();
+  }
+  dirty = true;
+}
+
+static void onSwipe(int dir) {  // dir = +1: finger moved left (next tool)
+  if (wakeOnly() || ntools < 2) return;
+  dotFrom = cur;
+  cur = (cur + dir + ntools) % ntools;
+  pageSinceMs = millis();
+  slideIn(dir);
+  dirty = true;
+}
+
+static void pollTouch() {
+  if (!touchOk) return;
+  static bool down = false;
+  static int16_t x0, y0, x1, y1;
+  static uint32_t lastRead = 0;
+  if (millis() - lastRead < 15) return;
+  lastRead = millis();
+  int16_t x[5], y[5];
+  uint8_t n = touch.getPoint(x, y, touch.getSupportTouchPoint());
+  if (n) {
+    if (!down) { x0 = x1 = x[0]; y0 = y1 = y[0]; }
+    else { x1 = x[0]; y1 = y[0]; }
+    down = true;
+    return;
+  }
+  if (!down) return;
+  down = false;
+  int16_t dx = x1 - x0, dy = y1 - y0;
+  if (abs(dx) > 60 && abs(dx) > 2 * abs(dy)) onSwipe(dx < 0 ? 1 : -1);
+  else if (abs(dx) < 30 && abs(dy) < 30) onTap(x0, y0);
+}
+
+static void pollButton() {
+  static bool was = false;
+  bool down = digitalRead(BTN_BOOT) == LOW;
+  if (down && !was) {
+    brightIdx = (brightIdx + 1) % sizeof(BRIGHT_LEVELS);
+    lastActivityMs = millis();
+    dirty = true;
+  }
+  was = down;
+}
+
+// Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS.
+// Activity = touch, picking the board up / moving it, BOOT button, new usage.
+static const uint32_t DIM_MS = 2UL * 60 * 1000, OFF_MS = 5UL * 60 * 1000;
+
+static void updateBrightness() {
+  uint32_t idle = millis() - lastActivityMs;
+  if (idle > OFF_MS) {
+    if (!screenOff) {
+      screenOff = true;
+      int cmd = CMD_PANEL_OFF;
+      xQueueSend(flushQ, &cmd, portMAX_DELAY);
+      curBright = 0;
+    }
+    return;
+  }
+  if (screenOff) {  // wake: panel back on, then redraw at the right brightness
+    screenOff = false;
+    int cmd = CMD_PANEL_ON;
+    xQueueSend(flushQ, &cmd, portMAX_DELAY);
+    curBright = 0;
+  }
+  uint8_t target = BRIGHT_LEVELS[brightIdx];
+  if (idle > DIM_MS) target = min<uint8_t>(target, 40);
+  if (target != curBright) {
+    pendingBright = target;
+    dirty = true;  // the flush task applies it with the next frame
+    curBright = target;
+  }
+}
+
+// ---- shake to launch ----
+// Samples the accelerometer at 100 Hz. A "jolt" is |a| deviating from 1 g by
+// more than JOLT_G; SHAKE_JOLTS jolts within SHAKE_WINDOW_MS count as a shake.
+// Normal handling, taps and setting it down stay well below that.
+static const float JOLT_G = 0.9f;
+static const int SHAKE_JOLTS = 4;
+static const uint32_t SHAKE_WINDOW_MS = 1200, SHAKE_COOLDOWN_MS = 4000;
+volatile bool shakeEvent = false;
+volatile bool moveEvent = false;
+static const float MOVE_G = 0.12f;
+
+static void imuTask(void *) {
+  uint32_t jolts[SHAKE_JOLTS] = {0};
+  int ji = 0;
+  uint32_t lastJolt = 0, lastShake = 0;
+  bool above = false;
+  float bx = 0, by = 0, bz = 0;  // slow baseline of the accel vector (gravity)
+  bool haveBase = false;
+  int settle = 100;
+  for (;;) {
+    float x, y, z;
+    if (imu.getAccelerometer(x, y, z)) {
+      float g = sqrtf(x * x + y * y + z * z);
+      lastG = g;
+      // Movement = accel departs from its slow baseline (picked up, tilted,
+      // nudged). Typing on the same desk stays well under MOVE_G.
+      if (!haveBase) { bx = x; by = y; bz = z; haveBase = true; }
+      if (settle) settle--;  // ignore the first second while the sensor settles
+      float dx = x - bx, dy = y - by, dz = z - bz;
+      float dev2 = dx * dx + dy * dy + dz * dz;
+      if (dev2 > maxDev) maxDev = dev2;
+      if (!settle && dev2 > MOVE_G * MOVE_G) { moveEvent = true; moveCount++; }
+      bx += (x - bx) * 0.02f; by += (y - by) * 0.02f; bz += (z - bz) * 0.02f;
+      bool hi = fabsf(g - 1.0f) > JOLT_G;
+      uint32_t now = millis();
+      if (hi && !above && now - lastJolt > 60) {  // rising edge = one jolt
+        lastJolt = now;
+        jolts[ji] = now;
+        ji = (ji + 1) % SHAKE_JOLTS;
+        uint32_t oldest = jolts[ji];  // after advancing, this is the oldest of the last N
+        if (oldest && now - oldest < SHAKE_WINDOW_MS && now - lastShake > SHAKE_COOLDOWN_MS) {
+          lastShake = now;
+          shakeEvent = true;
+          memset(jolts, 0, sizeof jolts);
+        }
+      }
+      above = hi;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+static void pollMove() {
+  if (!moveEvent) return;
+  moveEvent = false;
+  if (millis() - lastActivityMs > 1000) dirty = true;
+  lastActivityMs = millis();
+}
+
+static void pollShake() {
+  if (!shakeEvent) return;
+  shakeEvent = false;
+  lastActivityMs = millis();
+  shakeEnergy = 10;  // shake the screen back
+  const char *id = ntools ? tools[cur].id : "claude";
+  if (!hostOnline()) {
+    showToast("host offline");
+    return;
+  }
+  Serial.printf("{\"t\":\"shake\",\"tool\":\"%s\"}\n", id);
+  showToast("launching...");
+}
+
+// ---- main ----
+void setup() {
+  Serial.setRxBufferSize(8192);
+  Serial.begin(115200);
+  pinMode(BTN_BOOT, INPUT_PULLUP);
+  Wire.begin(IIC_SDA, IIC_SCL);
+
+  if (!canvases[0]->begin()) Serial.println("display init failed");
+  canvases[1]->begin(GFX_SKIP_OUTPUT_BEGIN);
+  bus->writeC8D8(0x36, 0xA0);  // MADCTL, as in Waveshare's examples
+  gfx->fillScreen(C_BG);
+  gfx->flush();
+  flushQ = xQueueCreate(1, sizeof(int));
+  for (auto &b : bufFree) {
+    b = xSemaphoreCreateBinary();
+    xSemaphoreGive(b);
+  }
+  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, nullptr, 0);
+
+  imuOk = imu.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  if (imuOk) {
+    imu.configAccelerometer(SensorQMI8658::ACC_RANGE_8G, SensorQMI8658::ACC_ODR_250Hz, SensorQMI8658::LPF_MODE_0);
+    imu.enableAccelerometer();
+    xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 2, nullptr, 1);
+  }
+
+  touch.setPins(TP_RST, TP_INT);
+  touchOk = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  if (touchOk) {
+    touch.setMaxCoordinates(LCD_W, LCD_H);
+    touch.setSwapXY(true);
+    touch.setMirrorXY(true, false);
+  }
+
+  lastActivityMs = millis();
+  Serial.println("{\"t\":\"hello\",\"fw\":1}");
+}
+
+void loop() {
+  pollSerial();
+  pollTouch();
+  pollButton();
+  pollShake();
+  pollMove();
+
+  static uint32_t lastHello = 0;
+  if (!hostOnline() && millis() - lastHello > 5000) {
+    lastHello = millis();
+    Serial.println("{\"t\":\"hello\",\"fw\":1}");
+  }
+
+  if (page == DETAIL && millis() - pageSinceMs > 60000 && millis() - lastActivityMs > 60000) {
+    page = TOOL;
+    dirty = true;
+  }
+
+  if (millis() - lastDriftMs > 120000) {  // burn-in: drift content by a few px
+    lastDriftMs = millis();
+    driftX = random(-4, 5);
+    driftY = random(-3, 4);
+    dirty = true;
+  }
+
+  static uint32_t lastTick = 0;
+  if (millis() - lastTick > 1000) {  // clock / countdowns / live dot
+    lastTick = millis();
+    dirty = true;
+  }
+
+  static uint32_t lastFrame = 0;
+  static bool animating = false;
+  if (millis() - lastFrame >= 25) {  // ~40 fps cap
+    uint32_t dt = millis() - lastFrame;
+    lastFrame = millis();
+    bool was = animating;
+    animating = animStep(min<uint32_t>(dt, 100));
+    if (animating || was) dirty = true;
+  }
+
+  updateBrightness();
+  if (dirty && !screenOff) {
+    dirty = false;
+    render();
+  }
+  if (!animating) delay(5);
+}

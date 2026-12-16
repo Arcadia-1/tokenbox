@@ -1,0 +1,12 @@
+# Python / uv
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+
+# PlatformIO
+firmware/.pio/
+
+# Local only: factory flash image of the board (not ours to redistribute)
+backup/
+*.bin
