@@ -1,9 +1,9 @@
-"""tokenbox: push AI coding-tool usage to the AMOLED display over USB.
+"""tokenbox: push AI coding-tool usage to the AMOLED display over USB or Bluetooth.
 
   tokenbox run          poll local usage and stream it to the display (default)
   tokenbox dump         print one snapshot as JSON (no device needed)
   tokenbox statusline   Claude Code statusLine command; saves rate limits for the display
-  tokenbox service      install / uninstall the systemd user service
+  tokenbox service      start at login (systemd or launchd)
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import os
 import sys
 import time
 
-from . import collect
+from . import ble, collect
 
 ESPRESSIF_VID = 0x303A
 
@@ -50,6 +50,25 @@ def open_port(dev: str):
     return s
 
 
+def connect(args):
+    """(link, description) over USB, else over Bluetooth, else (None, None)."""
+    dev = args.port or find_port(args.serial)
+    if dev:
+        try:
+            return open_port(dev), dev
+        except Exception as e:  # fall back to Bluetooth
+            print(f"open {dev} failed: {e}", file=sys.stderr)
+    name = None if args.no_ble or args.port or args.serial else ble.known_name()
+    if name:
+        try:
+            return ble.BleLink(name), f"{name} (Bluetooth)"
+        except LookupError:
+            pass  # out of range or off
+        except Exception as e:
+            print(f"Bluetooth connect failed: {e!r}", file=sys.stderr)
+    return None, None
+
+
 def run(args) -> None:
     import signal
 
@@ -76,29 +95,38 @@ def run(args) -> None:
     last_poll = 0.0
     snap = None
     waiting_logged = False
+    last_usb_check = 0.0
     demo_add: dict = {}
     while True:
-        # Connect first; while the display is unplugged, just look for it
-        # every couple of seconds and leave the logs alone.
+        # Connect first; while there is no display, just look for it every
+        # couple of seconds and leave the logs alone.
         if ser is None:
-            dev = args.port or find_port(args.serial)
-            if dev:
-                try:
-                    ser = open_port(dev)
-                    print(f"connected to {dev}", file=sys.stderr)
-                    waiting_logged = False
-                    last_poll = 0
-                    last_send = 0
-                    buf = b""
-                except Exception as e:
-                    print(f"open {dev} failed: {e}", file=sys.stderr)
-                    ser = None
+            ser, where = connect(args)
             if ser is None:
                 if not waiting_logged:
                     print("waiting for display...", file=sys.stderr)
                     waiting_logged = True
                 time.sleep(2)
                 continue
+            print(f"connected to {where}", file=sys.stderr)
+            waiting_logged = False
+            last_poll = 0
+            last_send = 0
+            buf = b""
+
+        # USB takes over from Bluetooth as soon as the cable is back.
+        if isinstance(ser, ble.BleLink) and time.time() - last_usb_check >= 2:
+            last_usb_check = time.time()
+            dev = find_port()
+            if dev:
+                try:
+                    usb = open_port(dev)
+                except Exception:
+                    pass  # stay on Bluetooth
+                else:
+                    ser.close()
+                    ser, buf, last_send = usb, b"", 0
+                    print(f"connected to {dev}", file=sys.stderr)
 
         now = time.time()
         if now - last_poll >= args.poll:
@@ -128,6 +156,8 @@ def run(args) -> None:
                             msg = json.loads(line)
                         except ValueError:
                             continue
+                        if str(msg.get("ble", "")).startswith("tokenbox-"):
+                            ble.remember(msg["ble"])
                         if args.verbose and msg.get("t") == "ack":
                             print(f"device ack: {msg}", file=sys.stderr)
                         if msg.get("t") == "shake" and launcher:
@@ -224,6 +254,7 @@ def main() -> None:
     r = sub.add_parser("run", help="stream usage to the display")
     r.add_argument("--port", help="serial port (default: auto-detect)")
     r.add_argument("--serial", help="only use the Espressif device with this USB serial number (e.g. its MAC)")
+    r.add_argument("--no-ble", action="store_true", help="only use USB")
     r.add_argument("--poll", type=float, default=1, help="seconds between log scans")
     r.add_argument("--interval", type=float, default=10, help="heartbeat: max seconds between sends when nothing changes")
     r.add_argument("-v", "--verbose", action="store_true")
@@ -235,7 +266,7 @@ def main() -> None:
     d.add_argument("--compact", action="store_true")
     st = sub.add_parser("statusline", help="Claude Code statusLine command")
     st.add_argument("--passthrough", help="another statusline command to run and show instead")
-    sv = sub.add_parser("service", help="manage the systemd user service")
+    sv = sub.add_parser("service", help="start at login (systemd or launchd)")
     sv_sub = sv.add_subparsers(dest="action", required=True)
     sv_sub.add_parser("install", help="install, enable and start; extra options are passed to `tokenbox run` "
                       "(e.g. --serial AA:BB:CC:DD:EE:FF --workdir ~/code)")

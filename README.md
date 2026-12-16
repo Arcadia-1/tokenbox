@@ -11,11 +11,13 @@ Shake to open a session in a terminal.
 
 ## Setup
 
-Needs the board, [uv](https://docs.astral.sh/uv/) and Linux with `systemd`.
+Needs the board, [uv](https://docs.astral.sh/uv/) and either macOS or Linux with
+`systemd`.
 
-1. **Serial access:** `sudo usermod -aG dialout $USER`, then reboot
+1. **Serial access** (Linux only): `sudo usermod -aG dialout $USER`, then reboot
    (logging out is often not enough).
-2. **Flash the board** (plug it in over USB-C):
+2. **Flash the board** (plug it in over USB-C; on macOS the port is
+   `/dev/cu.usbmodem*` instead of `/dev/ttyACM0`):
    ```sh
    git clone https://github.com/otoomey/tokenbox && cd tokenbox
    uv sync
@@ -34,6 +36,9 @@ Needs the board, [uv](https://docs.astral.sh/uv/) and Linux with `systemd`.
 That's it: from now on the display shows data within a few seconds of being
 plugged in.
 
+On macOS the service is a launchd agent logging to `~/Library/Logs/tokenbox.log`.
+The first shake asks for permission to control Ghostty (or Terminal).
+
 ### Data sources
 
 | tool | tokens | plan limits |
@@ -42,7 +47,20 @@ plugged in.
 | Codex | `~/.codex/sessions/**/*.jsonl` | same logs (`rate_limits`) |
 | OpenCode | `~/.local/share/opencode` (JSON storage or `opencode.db`) | none |
 
+## Bluetooth
+
+Plug the display in over USB once so the host learns its name, then unplug it
+(it has a battery, or power it from a charger). The host connects over
+Bluetooth, and the first time the display shows a passkey to type into the
+computer's pairing prompt. USB is used whenever the cable is connected;
+`--no-ble` turns Bluetooth off.
+
 ## Firmware
+
+`scripts/flash-arduino.sh` builds and flashes with `arduino-cli`
+(`brew install arduino-cli`) and Espressif's official core instead of
+PlatformIO. Use it on macOS in place of `scripts/flash.sh`: XProtect blocked
+the PlatformIO toolchain setup on macOS 26.
 
 ```sh
 uv sync                       # host + PlatformIO + esptool (Python 3.13 via .python-version)

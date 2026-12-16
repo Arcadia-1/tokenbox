@@ -8,11 +8,19 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 run() { uv run --project "$root" --quiet "$@"; }
 
-port="${PORT:-$(ls /dev/serial/by-id/*Espressif* 2>/dev/null | head -1)}"
+port="${PORT:-$(run python -c 'from tokenbox.cli import find_port; print(find_port() or "")')}"
 [ -n "$port" ] || { echo "no Espressif USB device found (set PORT=...)" >&2; exit 1; }
 
 # release the port if the tokenbox service holds it; restart it afterwards
-if systemctl --user is-active --quiet tokenbox 2>/dev/null; then
+agent="gui/$(id -u)/com.github.otoomey.tokenbox"
+plist="$HOME/Library/LaunchAgents/com.github.otoomey.tokenbox.plist"
+if [ "$(uname)" = Darwin ]; then
+  # KeepAlive would restart a killed process, so unload the agent instead
+  if launchctl print "$agent" >/dev/null 2>&1; then
+    launchctl bootout "$agent"
+    trap 'launchctl bootstrap "gui/$(id -u)" "$plist"' EXIT
+  fi
+elif systemctl --user is-active --quiet tokenbox 2>/dev/null; then
   systemctl --user stop tokenbox
   trap 'systemctl --user start tokenbox' EXIT
 fi

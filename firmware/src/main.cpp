@@ -16,6 +16,7 @@
 #include "TouchDrvCSTXXX.hpp"
 #include "SensorQMI8658.hpp"
 #include "qr_code.h"
+#include "ble_link.h"
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
 
@@ -387,7 +388,25 @@ bool hostBye = false;
 // waiting for the heartbeat timeout.
 bool usbPlugged = true;
 bool vbusPresent = true;  // USB power (from the PMU, refreshed by pollPower)
-static bool hostOnline() { return haveData && usbPlugged && !hostBye && millis() - lastRxMs < 25000; }
+int batteryPct = -1;      // -1: no battery / unknown
+bool charging = false;
+// A host on the USB cable takes priority over Bluetooth.
+uint32_t usbRxMs = 0;  // last line from a USB host; 0 = none, or it said bye
+static bool usbHostActive() { return usbPlugged && usbRxMs && millis() - usbRxMs < 25000; }
+uint32_t offlineSinceMs = 0;  // 0 while a host is online
+
+// Send one message line to the host on whichever links are up.
+static void emit(const char *fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg - 1, fmt, ap);
+  va_end(ap);
+  strcat(msg, "\n");
+  Serial.print(msg);
+  ble::send(msg);
+}
+static bool hostOnline() { return haveData && (usbPlugged || ble::linked) && !hostBye && millis() - lastRxMs < 25000; }
 
 static void drawClock(int16_t y) {
   uint32_t now = nowEpoch();
@@ -454,16 +473,19 @@ static void drawWaiting() {
 
 // Shown when no host is around: a QR code linking to the project, so a fresh
 // board (or one plugged into another machine) explains how to get going.
-static const uint32_t QR_AFTER_OFFLINE_MS = 2UL * 60 * 1000;
+static const uint32_t QR_AFTER_OFFLINE_MS = 15UL * 1000;  // long enough to switch links
 bool qrRequested = false;  // shaken while offline: show the QR right away
 static bool showQrPage() {
-  return !haveData || (!hostOnline() && (qrRequested || millis() - lastRxMs > QR_AFTER_OFFLINE_MS));
+  return !haveData ||
+         (!hostOnline() && (qrRequested || (offlineSinceMs && millis() - offlineSinceMs > QR_AFTER_OFFLINE_MS)));
 }
 
 static void drawQrPage() {
   if (haveData) drawClock(40);  // "host offline - data from ..." pill
   else text(CX, 52, "waiting for host", u8g2_font_helvB18_tr, C_TEXT, -1);
-  text(CX, haveData ? 74 : 80, "install the host app:", u8g2_font_helvR12_tr, C_DIM, -1);
+  char hint[64];
+  snprintf(hint, sizeof hint, "install the host app  -  %s", ble::name);
+  text(CX, haveData ? 74 : 80, hint, u8g2_font_helvR12_tr, C_DIM, -1);
 
   const int16_t m = 7, quiet = 3;  // px per module, quiet-zone modules
   const int16_t side = (QR_SIZE + 2 * quiet) * m;
@@ -699,6 +721,11 @@ static void pollPower() {
   if (millis() - lastVbus > 500) {
     lastVbus = millis();
     vbusPresent = pmu.isVbusIn();
+    int pct = pmu.isBatteryConnect() ? pmu.getBatteryPercent() : -1;
+    bool chg = pmu.isCharging();
+    if (pct != batteryPct || chg != charging) dirty = true;
+    batteryPct = pct;
+    charging = chg;
   }
   pmu.getIrqStatus();
   bool pressed = pmu.isPekeyNegativeIrq(), released = pmu.isPekeyPositiveIrq();
@@ -753,15 +780,42 @@ static void initPower() {
   if (releasedEarly) powerOff();
 }
 
+// Top right, inside the rounded corner. The percentage is left out while the
+// wide "host offline" banner is up.
+static void drawBattery() {
+  if (batteryPct < 0) return;
+  const int16_t x = 392, y = 38, w = 30, h = 14;
+  uint16_t fill = charging ? C_OK : batteryPct <= 15 ? C_BAD : C_DIM;
+  gfx->drawRoundRect(X(x), Y(y), w, h, 3, C_DIM);
+  gfx->fillRect(X(x + w), Y(y + 4), 3, h - 8, C_DIM);
+  gfx->fillRect(X(x + 2), Y(y + 2), (w - 4) * min(batteryPct, 100) / 100, h - 4, fill);
+  if (hostOnline()) {
+    char buf[8];
+    snprintf(buf, sizeof buf, "%d%%", batteryPct);
+    text(x - 6, y + 13, buf, u8g2_font_helvR12_tr, C_DIM, 1);
+  }
+}
+
+static void drawPairing() {
+  char key[8];
+  snprintf(key, sizeof key, "%06lu", (unsigned long)ble::passkey);
+  text(CX, 150, "Bluetooth pairing", u8g2_font_helvB18_tr, C_TEXT, -1);
+  text(CX, 190, "enter this code on your computer", u8g2_font_helvR14_tr, C_DIM, -1);
+  text(CX, 272, key, u8g2_font_logisoso42_tn, C_TEXT, -1);
+  text(CX, 330, ble::name, u8g2_font_helvR12_tr, C_FAINT, -1);
+}
+
 static void render() {
   xSemaphoreTake(bufFree[drawIdx], portMAX_DELAY);  // wait until this buffer was sent
   gfx = canvases[drawIdx];
   uint32_t t0 = micros();
   gfx->fillScreen(C_BG);
-  if (showQrPage()) drawQrPage();
+  if (ble::passkey) drawPairing();
+  else if (showQrPage()) drawQrPage();
   else if (ntools == 0) drawWaiting();
   else if (page == DETAIL) drawDetail();
   else drawToolPage();
+  drawBattery();
   drawToast();
   drawPowerPopup();
   renderUs = micros() - t0;
@@ -857,28 +911,38 @@ static void handleLine(const char *line) {
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  Serial.printf("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d}\n", ntools,
+  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"ble\":\"%s\"}", ntools,
                 ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
                 screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
-                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1);
+                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, ble::name);
   maxDev = 0;
 }
 
-static void pollSerial() {
-  static char buf[8192];
-  static size_t len = 0;
-  while (Serial.available()) {
-    char c = Serial.read();
+// Assembles lines from one link.
+struct LineBuf {
+  char buf[8192];
+  size_t len = 0;
+  bool push(char c) {  // true when a line was handled
     if (c == '\n') {
       buf[len] = 0;
-      if (len) handleLine(buf);
+      bool got = len > 0;
+      if (got) handleLine(buf);
       len = 0;
+      return got;
     } else if (len < sizeof buf - 1) {
       buf[len++] = c;
     } else {
       len = 0;  // overlong line, drop
     }
+    return false;
   }
+};
+
+static void pollHost() {
+  static LineBuf usb, air;
+  while (Serial.available())
+    if (usb.push(Serial.read())) usbRxMs = strstr(usb.buf, "\"bye\"") ? 0 : millis();
+  for (int c; (c = ble::read()) >= 0;) air.push(c);
 }
 
 // ---- input ----
@@ -898,7 +962,7 @@ static void onTap(int16_t x, int16_t y) {
   }
   if (wakeOnly()) return;
   if (y < 72) {
-    Serial.println("{\"t\":\"req\"}");  // tap the clock: refresh now
+    emit("{\"t\":\"req\"}");  // tap the clock: refresh now
   } else if (ntools) {
     page = page == DETAIL ? TOOL : DETAIL;
     pageSinceMs = millis();
@@ -1051,7 +1115,7 @@ static void pollShake() {
     dirty = true;
     return;
   }
-  Serial.printf("{\"t\":\"shake\",\"tool\":\"%s\"}\n", id);
+  emit("{\"t\":\"shake\",\"tool\":\"%s\"}", id);
   showToast("launching...");
 }
 
@@ -1091,7 +1155,8 @@ void setup() {
   }
 
   lastActivityMs = millis();
-  Serial.println("{\"t\":\"hello\",\"fw\":1}");
+  ble::begin();
+  emit("{\"t\":\"hello\",\"fw\":1,\"ble\":\"%s\"}", ble::name);
 }
 
 void loop() {
@@ -1105,7 +1170,16 @@ void loop() {
       dirty = true;
     }
   }
-  pollSerial();
+  pollHost();
+  ble::poll(!usbHostActive());
+  if (hostOnline()) offlineSinceMs = 0;
+  else if (!offlineSinceMs) offlineSinceMs = millis();
+  static uint32_t shownKey = 0;
+  if (ble::passkey != shownKey) {  // pairing started or ended: wake and redraw
+    shownKey = ble::passkey;
+    lastActivityMs = millis();
+    dirty = true;
+  }
   pollTouch();
   pollButton();
   pollShake();
@@ -1115,7 +1189,7 @@ void loop() {
   static uint32_t lastHello = 0;
   if (!hostOnline() && millis() - lastHello > 5000) {
     lastHello = millis();
-    Serial.println("{\"t\":\"hello\",\"fw\":1}");
+    emit("{\"t\":\"hello\",\"fw\":1,\"ble\":\"%s\"}", ble::name);
   }
 
   if (page == DETAIL && millis() - pageSinceMs > 60000 && millis() - lastActivityMs > 60000) {
