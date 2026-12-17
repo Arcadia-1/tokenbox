@@ -155,16 +155,17 @@ def run(args) -> None:
         # USB takes over from Bluetooth as soon as the cable is back.
         if isinstance(ser, ble.BleLink) and time.time() - last_usb_check >= 2:
             last_usb_check = time.time()
-            dev = find_port()
-            if dev:
+            usb_port = find_port()
+            if usb_port:
                 try:
-                    usb = open_port(dev)
+                    usb = open_port(usb_port)
                 except Exception:
                     pass  # stay on Bluetooth
                 else:
                     ser.close()
                     ser, buf, last_send = usb, b"", 0
-                    print(f"connected to {dev}", file=sys.stderr)
+                    dev = {}
+                    print(f"connected to {usb_port}", file=sys.stderr)
 
         now = time.time()
         if now - last_poll >= args.poll:
