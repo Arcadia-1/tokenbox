@@ -4,6 +4,7 @@
   tokenbox dump         print one snapshot as JSON (no device needed)
   tokenbox statusline   Claude Code statusLine command; saves rate limits for the display
   tokenbox service      start at login (systemd or launchd)
+  tokenbox update       install the newest release now
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import sys
 import time
 
 from . import ble, collect
+from .update import Updater
 
 ESPRESSIF_VID = 0x303A
 
@@ -76,6 +78,7 @@ def run(args) -> None:
 
     sources = collect.default_sources()
     launcher = None if args.no_launch else Launcher(args.workdir, args.terminal)
+    updater = Updater(not args.no_update)
     ser = None
 
     def stop(signum, frame):
@@ -98,6 +101,11 @@ def run(args) -> None:
     last_usb_check = 0.0
     demo_add: dict = {}
     while True:
+        updater.poll()
+        if updater.updated:
+            print(f"updated to {updater.updated}; restarting", file=sys.stderr)
+            stop(0, None)  # the service manager starts the new version
+
         # Connect first; while there is no display, just look for it every
         # couple of seconds and leave the logs alone.
         if ser is None:
@@ -254,6 +262,7 @@ def main() -> None:
     r = sub.add_parser("run", help="stream usage to the display")
     r.add_argument("--port", help="serial port (default: auto-detect)")
     r.add_argument("--serial", help="only use the Espressif device with this USB serial number (e.g. its MAC)")
+    r.add_argument("--no-update", action="store_true", help="do not look for new releases")
     r.add_argument("--no-ble", action="store_true", help="only use USB")
     r.add_argument("--poll", type=float, default=1, help="seconds between log scans")
     r.add_argument("--interval", type=float, default=10, help="heartbeat: max seconds between sends when nothing changes")
@@ -264,6 +273,7 @@ def main() -> None:
     r.add_argument("--demo", action="store_true", help="add fake token bursts (to preview the animation)")
     d = sub.add_parser("dump", help="print one snapshot")
     d.add_argument("--compact", action="store_true")
+    sub.add_parser("update", help="install the newest release now")
     st = sub.add_parser("statusline", help="Claude Code statusLine command")
     st.add_argument("--passthrough", help="another statusline command to run and show instead")
     sv = sub.add_parser("service", help="start at login (systemd or launchd)")
@@ -278,6 +288,13 @@ def main() -> None:
         if args.cmd is None:
             args = r.parse_args([])
         run(args)
+    elif args.cmd == "update":
+        from . import update
+
+        if not update.managed():
+            sys.exit("not installed from GitHub with `uv tool install git+https://github.com/otoomey/tokenbox`")
+        tag = update.check_and_install()
+        print(f"updated to {tag}; restart the service to use it" if tag else "already up to date")
     elif args.cmd == "dump":
         dump(args)
     elif args.cmd == "statusline":
