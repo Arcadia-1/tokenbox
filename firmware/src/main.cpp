@@ -16,6 +16,21 @@
 #include "TouchDrvCSTXXX.hpp"
 #include "SensorQMI8658.hpp"
 #include "qr_code.h"
+#include "ble_link.h"
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
+
+// Bump when a release needs the display flashed again: hosts offer the new
+// image to displays that report a lower number (see scripts/firmware_manifest.py).
+#ifndef FW_VERSION
+#define FW_VERSION 2
+#endif
+
+// A new image from an over-the-air update stays on probation until it has run
+// well for a while (see loop); a crash before that boots the previous image.
+extern "C" bool verifyRollbackLater() { return true; }
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
 
@@ -387,7 +402,26 @@ bool hostBye = false;
 // waiting for the heartbeat timeout.
 bool usbPlugged = true;
 bool vbusPresent = true;  // USB power (from the PMU, refreshed by pollPower)
-static bool hostOnline() { return haveData && usbPlugged && !hostBye && millis() - lastRxMs < 25000; }
+int batteryPct = -1;      // -1: no battery / unknown
+bool charging = false;
+// A host on the USB cable takes priority over Bluetooth.
+uint32_t usbRxMs = 0;  // last line from a USB host; 0 = none, or it said bye
+static bool usbHostActive() { return usbPlugged && usbRxMs && millis() - usbRxMs < 25000; }
+uint32_t offlineSinceMs = 0;  // 0 while a host is online
+
+// Send one message line to the host on whichever links are up.
+static void emit(const char *fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg - 1, fmt, ap);
+  va_end(ap);
+  strcat(msg, "\n");
+  Serial.print(msg);
+  Serial.flush();  // otherwise a reply can sit in the USB buffer until the next message
+  ble::send(msg);
+}
+static bool hostOnline() { return haveData && (usbPlugged || ble::linked) && !hostBye && millis() - lastRxMs < 25000; }
 
 static void drawClock(int16_t y) {
   uint32_t now = nowEpoch();
@@ -454,16 +488,19 @@ static void drawWaiting() {
 
 // Shown when no host is around: a QR code linking to the project, so a fresh
 // board (or one plugged into another machine) explains how to get going.
-static const uint32_t QR_AFTER_OFFLINE_MS = 2UL * 60 * 1000;
+static const uint32_t QR_AFTER_OFFLINE_MS = 15UL * 1000;  // long enough to switch links
 bool qrRequested = false;  // shaken while offline: show the QR right away
 static bool showQrPage() {
-  return !haveData || (!hostOnline() && (qrRequested || millis() - lastRxMs > QR_AFTER_OFFLINE_MS));
+  return !haveData ||
+         (!hostOnline() && (qrRequested || (offlineSinceMs && millis() - offlineSinceMs > QR_AFTER_OFFLINE_MS)));
 }
 
 static void drawQrPage() {
   if (haveData) drawClock(40);  // "host offline - data from ..." pill
   else text(CX, 52, "waiting for host", u8g2_font_helvB18_tr, C_TEXT, -1);
-  text(CX, haveData ? 74 : 80, "install the host app:", u8g2_font_helvR12_tr, C_DIM, -1);
+  char hint[64];
+  snprintf(hint, sizeof hint, "install the host app  -  %s", ble::name);
+  text(CX, haveData ? 74 : 80, hint, u8g2_font_helvR12_tr, C_DIM, -1);
 
   const int16_t m = 7, quiet = 3;  // px per module, quiet-zone modules
   const int16_t side = (QR_SIZE + 2 * quiet) * m;
@@ -699,6 +736,11 @@ static void pollPower() {
   if (millis() - lastVbus > 500) {
     lastVbus = millis();
     vbusPresent = pmu.isVbusIn();
+    int pct = pmu.isBatteryConnect() ? pmu.getBatteryPercent() : -1;
+    bool chg = pmu.isCharging();
+    if (pct != batteryPct || chg != charging) dirty = true;
+    batteryPct = pct;
+    charging = chg;
   }
   pmu.getIrqStatus();
   bool pressed = pmu.isPekeyNegativeIrq(), released = pmu.isPekeyPositiveIrq();
@@ -753,15 +795,65 @@ static void initPower() {
   if (releasedEarly) powerOff();
 }
 
+// Top right, inside the rounded corner. The percentage is left out while the
+// wide "host offline" banner is up.
+static void drawBattery() {
+  if (batteryPct < 0) return;
+  const int16_t x = 392, y = 38, w = 30, h = 14;
+  uint16_t fill = charging ? C_OK : batteryPct <= 15 ? C_BAD : C_DIM;
+  gfx->drawRoundRect(X(x), Y(y), w, h, 3, C_DIM);
+  gfx->fillRect(X(x + w), Y(y + 4), 3, h - 8, C_DIM);
+  gfx->fillRect(X(x + 2), Y(y + 2), (w - 4) * min(batteryPct, 100) / 100, h - 4, fill);
+  if (hostOnline()) {
+    char buf[8];
+    snprintf(buf, sizeof buf, "%d%%", batteryPct);
+    text(x - 6, y + 13, buf, u8g2_font_helvR12_tr, C_DIM, 1);
+  }
+}
+
+// ---- over-the-air firmware update (host pushes an app image in chunks) ----
+// A flash write disables the cache and interrupts for a moment. An I2C
+// transaction in flight then loses its completion interrupt and the bus hangs
+// for good, so nothing else may use I2C while an update runs: the IMU task
+// pauses (it checks ota.active) and the loop skips touch and power polling.
+struct Ota {
+  bool active = false;
+  uint32_t size = 0, off = 0, lastMs = 0;
+  char want[65] = "";
+  mbedtls_sha256_context sha;
+} ota;
+
+static void drawOta() {
+  int pct = ota.size ? (int)((uint64_t)ota.off * 100 / ota.size) : 0;
+  char buf[24];
+  snprintf(buf, sizeof buf, "%d%%", pct);
+  text(CX, 190, "Updating firmware", u8g2_font_helvB18_tr, C_TEXT, -1);
+  text(CX, 226, "keep the display powered", u8g2_font_helvR14_tr, C_DIM, -1);
+  bar(90, 262, 300, 12, pct, C_OK);
+  text(CX, 316, buf, u8g2_font_helvB18_tr, C_TEXT, -1);
+}
+
+static void drawPairing() {
+  char key[8];
+  snprintf(key, sizeof key, "%06lu", (unsigned long)ble::passkey);
+  text(CX, 150, "Bluetooth pairing", u8g2_font_helvB18_tr, C_TEXT, -1);
+  text(CX, 190, "enter this code on your computer", u8g2_font_helvR14_tr, C_DIM, -1);
+  text(CX, 272, key, u8g2_font_logisoso42_tn, C_TEXT, -1);
+  text(CX, 330, ble::name, u8g2_font_helvR12_tr, C_FAINT, -1);
+}
+
 static void render() {
   xSemaphoreTake(bufFree[drawIdx], portMAX_DELAY);  // wait until this buffer was sent
   gfx = canvases[drawIdx];
   uint32_t t0 = micros();
   gfx->fillScreen(C_BG);
-  if (showQrPage()) drawQrPage();
+  if (ota.active) drawOta();
+  else if (ble::passkey) drawPairing();
+  else if (showQrPage()) drawQrPage();
   else if (ntools == 0) drawWaiting();
   else if (page == DETAIL) drawDetail();
   else drawToolPage();
+  drawBattery();
   drawToast();
   drawPowerPopup();
   renderUs = micros() - t0;
@@ -797,10 +889,69 @@ static void readSum(Sum &s, JsonObjectConst o) {
   s.n = o["n"] | 0U;
 }
 
+static void otaFail(const char *why) {
+  if (ota.active) Update.abort();
+  ota.active = false;
+  emit("{\"t\":\"ota\",\"err\":\"%s\"}", why);
+  showToast("update failed");
+}
+
+static void handleOta(JsonDocument &doc) {
+  const char *op = doc["op"] | "";
+  ota.lastMs = millis();
+  lastActivityMs = millis();  // keep the screen on
+  dirty = true;
+  if (!strcmp(op, "begin")) {
+    if (ota.active) Update.abort();
+    ota.active = false;
+    uint32_t size = doc["size"] | 0U;
+    const char *sha = doc["sha"] | "";
+    if (!vbusPresent && batteryPct < 30) return otaFail("battery low");
+    if (!size || strlen(sha) != 64) return otaFail("bad request");
+    ota.size = size;
+    ota.off = 0;
+    ota.active = true;
+    delay(30);  // an IMU read already under way finishes before the first flash write
+    if (!Update.begin(size)) return otaFail("no space");
+    mbedtls_sha256_init(&ota.sha);
+    mbedtls_sha256_starts(&ota.sha, 0);
+    strcpy(ota.want, sha);
+    emit("{\"t\":\"ota\",\"ok\":1,\"off\":0}");
+  } else if (!strcmp(op, "data")) {
+    static uint8_t buf[4608];
+    const char *b64 = doc["b"] | "";
+    size_t n = 0;
+    if (!ota.active || (doc["off"] | 0U) != ota.off) return otaFail("out of sync");
+    if (mbedtls_base64_decode(buf, sizeof buf, &n, (const uint8_t *)b64, strlen(b64)) || !n || ota.off + n > ota.size)
+      return otaFail("bad data");
+    if (Update.write(buf, n) != n) return otaFail("flash write failed");
+    mbedtls_sha256_update(&ota.sha, buf, n);
+    ota.off += n;
+    emit("{\"t\":\"ota\",\"ok\":1,\"off\":%u}", (unsigned)ota.off);
+  } else if (!strcmp(op, "end")) {
+    uint8_t hash[32];
+    char hex[65];
+    if (!ota.active || ota.off != ota.size) return otaFail("incomplete");
+    mbedtls_sha256_finish(&ota.sha, hash);
+    mbedtls_sha256_free(&ota.sha);
+    for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", hash[i]);
+    if (strcasecmp(hex, ota.want)) return otaFail("checksum mismatch");
+    if (!Update.end(true)) return otaFail("image rejected");
+    ota.active = false;
+    emit("{\"t\":\"ota\",\"ok\":1,\"done\":1}");
+    delay(500);  // let the reply out
+    ESP.restart();
+  } else if (!strcmp(op, "abort")) {
+    if (ota.active) Update.abort();
+    ota.active = false;
+  }
+}
+
 static void handleLine(const char *line) {
   JsonDocument doc;
   if (deserializeJson(doc, line)) return;
   const char *type = doc["t"] | "";
+  if (!strcmp(type, "ota")) return handleOta(doc);
   if (!strcmp(type, "bye")) {
     hostBye = true;
     lastActivityMs = millis();  // wake the screen so it is noticed
@@ -857,28 +1008,43 @@ static void handleLine(const char *line) {
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  Serial.printf("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d}\n", ntools,
+  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\"}", ntools,
                 ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
                 screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
-                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1);
+                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, FW_VERSION, ble::name);
   maxDev = 0;
 }
 
-static void pollSerial() {
-  static char buf[8192];
-  static size_t len = 0;
-  while (Serial.available()) {
-    char c = Serial.read();
+// Assembles lines from one link.
+struct LineBuf {
+  char buf[8192];
+  size_t len = 0;
+  bool push(char c) {  // true when a line was handled
     if (c == '\n') {
       buf[len] = 0;
-      if (len) handleLine(buf);
+      bool got = len > 0;
+      if (got) handleLine(buf);
       len = 0;
+      return got;
     } else if (len < sizeof buf - 1) {
       buf[len++] = c;
     } else {
       len = 0;  // overlong line, drop
     }
+    return false;
   }
+};
+
+static void pollHost() {
+  static LineBuf usb, air;
+  // One message per call, so the loop gets to redraw between update chunks.
+  while (Serial.available())
+    if (usb.push(Serial.read())) {
+      usbRxMs = strstr(usb.buf, "\"bye\"") ? 0 : millis();
+      return;
+    }
+  for (int c; (c = ble::read()) >= 0;)
+    if (air.push(c)) return;
 }
 
 // ---- input ----
@@ -898,7 +1064,7 @@ static void onTap(int16_t x, int16_t y) {
   }
   if (wakeOnly()) return;
   if (y < 72) {
-    Serial.println("{\"t\":\"req\"}");  // tap the clock: refresh now
+    emit("{\"t\":\"req\"}");  // tap the clock: refresh now
   } else if (ntools) {
     page = page == DETAIL ? TOOL : DETAIL;
     pageSinceMs = millis();
@@ -1001,6 +1167,10 @@ static void imuTask(void *) {
   bool haveBase = false;
   int settle = 100;
   for (;;) {
+    if (ota.active) {  // see the note above the OTA code
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
     float x, y, z;
     if (imu.getAccelerometer(x, y, z)) {
       float g = sqrtf(x * x + y * y + z * z);
@@ -1051,12 +1221,15 @@ static void pollShake() {
     dirty = true;
     return;
   }
-  Serial.printf("{\"t\":\"shake\",\"tool\":\"%s\"}\n", id);
+  emit("{\"t\":\"shake\",\"tool\":\"%s\"}", id);
   showToast("launching...");
 }
 
 // ---- main ----
 void setup() {
+#ifdef FW_CRASH_TEST
+  abort();  // test build: checks that a bad update rolls back
+#endif
   Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   pinMode(BTN_BOOT, INPUT_PULLUP);
@@ -1091,7 +1264,8 @@ void setup() {
   }
 
   lastActivityMs = millis();
-  Serial.println("{\"t\":\"hello\",\"fw\":1}");
+  ble::begin();
+  emit("{\"t\":\"hello\",\"fw\":%d,\"ble\":\"%s\"}", FW_VERSION, ble::name);
 }
 
 void loop() {
@@ -1105,17 +1279,33 @@ void loop() {
       dirty = true;
     }
   }
-  pollSerial();
-  pollTouch();
+  pollHost();
+  ble::poll(!usbHostActive());
+  if (hostOnline()) offlineSinceMs = 0;
+  else if (!offlineSinceMs) offlineSinceMs = millis();
+  static uint32_t shownKey = 0;
+  if (ble::passkey != shownKey) {  // pairing started or ended: wake and redraw
+    shownKey = ble::passkey;
+    lastActivityMs = millis();
+    dirty = true;
+  }
+  if (!ota.active) pollTouch();
   pollButton();
   pollShake();
   pollMove();
-  pollPower();
+  if (!ota.active) pollPower();
+
+  if (ota.active && millis() - ota.lastMs > 30000) otaFail("timed out");
+  static bool confirmed = false;
+  if (!confirmed && millis() > 20000) {  // healthy for 20 s: keep this image
+    confirmed = true;
+    esp_ota_mark_app_valid_cancel_rollback();
+  }
 
   static uint32_t lastHello = 0;
   if (!hostOnline() && millis() - lastHello > 5000) {
     lastHello = millis();
-    Serial.println("{\"t\":\"hello\",\"fw\":1}");
+    emit("{\"t\":\"hello\",\"fw\":%d,\"ble\":\"%s\"}", FW_VERSION, ble::name);
   }
 
   if (page == DETAIL && millis() - pageSinceMs > 60000 && millis() - lastActivityMs > 60000) {

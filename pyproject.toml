@@ -1,10 +1,13 @@
 [project]
 name = "tokenbox"
-version = "0.1.0"
+version = "0.2.0"
 description = "Live Claude Code / Codex / OpenCode usage on a Waveshare ESP32-S3 AMOLED display over USB"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pyserial>=3.5"]
+dependencies = [
+    "bleak>=3.1.0",
+    "pyserial>=3.5",
+]
 
 [project.urls]
 Repository = "https://github.com/otoomey/tokenbox"

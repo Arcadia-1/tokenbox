@@ -1,0 +1,26 @@
+# Pushing a vX.Y.Z tag builds the display firmware and publishes a release with
+# firmware.bin and firmware.json, which running hosts use to update the display.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches pyproject.toml
+        run: |
+          v=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME but pyproject.toml says $v" >&2; exit 1; }
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Build firmware
+        run: scripts/flash-arduino.sh --build
+      - name: Release assets
+        run: scripts/firmware_manifest.py firmware/.pio/arduino/build/tokenbox.ino.bin dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/firmware.bin dist/firmware.json --generate-notes
