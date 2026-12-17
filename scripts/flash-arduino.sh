@@ -4,6 +4,7 @@
 #   brew install arduino-cli
 #   scripts/flash-arduino.sh            (auto-detects the board)
 #   scripts/flash-arduino.sh --build    (compile only)
+#   EXTRA_FLAGS="-DFW_VERSION=3" scripts/flash-arduino.sh --build   (test builds)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 index=https://espressif.github.io/arduino-esp32/package_esp32_index.json
@@ -28,7 +29,7 @@ cp -R "$root/firmware/src" "$sketch/src"
 arduino-cli compile --fqbn "$fqbn" \
   --build-property build.partitions=default_16MB \
   --build-property upload.maximum_size=6553600 \
-  --build-property "compiler.cpp.extra_flags=-DESP32QSPI_MAX_PIXELS_AT_ONCE=8192 -DESP32QSPI_FREQUENCY=80000000" \
+  --build-property "compiler.cpp.extra_flags=-DESP32QSPI_MAX_PIXELS_AT_ONCE=8192 -DESP32QSPI_FREQUENCY=80000000 ${EXTRA_FLAGS:-}" \
   --build-path "$sketch/../build" "$sketch"
 [ "${1:-}" != --build ] || exit 0
 

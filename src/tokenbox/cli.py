@@ -5,6 +5,7 @@
   tokenbox statusline   Claude Code statusLine command; saves rate limits for the display
   tokenbox service      start at login (systemd or launchd)
   tokenbox update       install the newest release now
+  tokenbox firmware     flash the display with the newest release's firmware now
 """
 
 from __future__ import annotations
@@ -14,8 +15,10 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
-from . import ble, collect
+from . import ble, collect, ota
+from . import update
 from .update import Updater
 
 ESPRESSIF_VID = 0x303A
@@ -71,6 +74,29 @@ def connect(args):
     return None, None
 
 
+def power_ok(dev: dict, min_battery: int) -> bool:
+    return dev.get("vbus") == 1 or dev.get("bat", -1) >= min_battery
+
+
+def flash_firmware(ser, image: bytes) -> bool:
+    """Push an image; True if the display took it (it reboots). False: it stays as it was."""
+    last = [-1]
+
+    def progress(done: int, total: int) -> None:
+        if done * 10 // total != last[0]:
+            last[0] = done * 10 // total
+            print(f"firmware: {done * 100 // total}%", file=sys.stderr)
+
+    print(f"flashing {len(image) // 1024} KiB of display firmware over {'Bluetooth' if isinstance(ser, ble.BleLink) else 'USB'}", file=sys.stderr)
+    try:
+        ota.push(ser, image, progress)
+    except ota.OtaError as e:
+        print(f"firmware update failed: {e}", file=sys.stderr)
+        return False
+    print("firmware updated; the display restarts", file=sys.stderr)
+    return True
+
+
 def run(args) -> None:
     import signal
 
@@ -99,6 +125,9 @@ def run(args) -> None:
     snap = None
     waiting_logged = False
     last_usb_check = 0.0
+    dev: dict = {}  # what the display last reported: fw, vbus, bat
+    fw_tried = 0.0
+    fw_checked = 0.0
     demo_add: dict = {}
     while True:
         updater.poll()
@@ -121,6 +150,7 @@ def run(args) -> None:
             last_poll = 0
             last_send = 0
             buf = b""
+            dev = {}
 
         # USB takes over from Bluetooth as soon as the cable is back.
         if isinstance(ser, ble.BleLink) and time.time() - last_usb_check >= 2:
@@ -166,6 +196,9 @@ def run(args) -> None:
                             continue
                         if str(msg.get("ble", "")).startswith("tokenbox-"):
                             ble.remember(msg["ble"])
+                        if "fw" in msg and msg["fw"] != dev.get("fw"):
+                            print(f"display firmware {msg['fw']}", file=sys.stderr)
+                        dev.update({k: msg[k] for k in ("fw", "vbus", "bat") if isinstance(msg.get(k), int)})
                         if args.verbose and msg.get("t") == "ack":
                             print(f"device ack: {msg}", file=sys.stderr)
                         if msg.get("t") == "shake" and launcher:
@@ -183,6 +216,41 @@ def run(args) -> None:
                             last_poll = last_send = 0  # re-poll and send now
                     elif args.verbose and line:
                         print("device> " + line.decode(errors="replace"), file=sys.stderr)
+            if dev.get("fw") and time.time() - fw_checked >= 3:
+                fw_checked = time.time()
+                job = None  # (image, or None to fetch the newest release's)
+                manual = update.REQUEST_FILE.exists()
+                if manual:
+                    try:
+                        req = json.loads(update.REQUEST_FILE.read_text() or "{}")
+                    except ValueError:
+                        req = {}
+                    update.REQUEST_FILE.unlink(missing_ok=True)
+                    print("firmware update requested", file=sys.stderr)
+                    if dev["fw"] < 2:
+                        print("this display's firmware cannot be updated over the air: flash it over USB", file=sys.stderr)
+                    elif not power_ok(dev, 30):
+                        print("firmware update refused: the display is on a low battery", file=sys.stderr)
+                    else:
+                        try:
+                            job = Path(req["file"]).read_bytes() if req.get("file") else update.latest_firmware()
+                        except Exception as e:
+                            print(f"firmware update failed: {e}", file=sys.stderr)
+                elif (updater.firmware and dev["fw"] >= 2 and updater.firmware[1]["fw"] > dev["fw"]
+                      and power_ok(dev, 50) and time.time() - fw_tried > 3600):
+                    fw_tried = time.time()
+                    tag, m = updater.firmware
+                    print(f"display firmware {dev['fw']} -> {m['fw']} ({tag})", file=sys.stderr)
+                    try:
+                        job = update.download_firmware(tag, m)
+                    except Exception as e:
+                        print(f"firmware download failed: {e}", file=sys.stderr)
+                if job and flash_firmware(ser, job):
+                    ser.close()
+                    ser = None
+                    time.sleep(3)  # let it reboot before looking for it again
+                    continue
+
             if snap and time.time() - last_send >= args.interval:
                 snap["now"] = int(time.time())
                 ser.write(json.dumps(snap, separators=(",", ":")).encode() + b"\n")
@@ -274,6 +342,8 @@ def main() -> None:
     d = sub.add_parser("dump", help="print one snapshot")
     d.add_argument("--compact", action="store_true")
     sub.add_parser("update", help="install the newest release now")
+    fwp = sub.add_parser("firmware", help="flash the display with the newest release's firmware now")
+    fwp.add_argument("--file", help="flash this app image (build/tokenbox.ino.bin) instead")
     st = sub.add_parser("statusline", help="Claude Code statusLine command")
     st.add_argument("--passthrough", help="another statusline command to run and show instead")
     sv = sub.add_parser("service", help="start at login (systemd or launchd)")
@@ -289,12 +359,17 @@ def main() -> None:
             args = r.parse_args([])
         run(args)
     elif args.cmd == "update":
-        from . import update
-
         if not update.managed():
             sys.exit("not installed from GitHub with `uv tool install git+https://github.com/otoomey/tokenbox`")
         tag = update.check_and_install()
         print(f"updated to {tag}; restart the service to use it" if tag else "already up to date")
+    elif args.cmd == "firmware":
+        collect.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        file = str(Path(args.file).expanduser().resolve()) if args.file else None
+        if file and not Path(file).is_file():
+            sys.exit(f"{file}: no such file")
+        update.REQUEST_FILE.write_text(json.dumps({"file": file}))
+        print("requested: the running service flashes the display within a few seconds (watch its log)")
     elif args.cmd == "dump":
         dump(args)
     elif args.cmd == "statusline":

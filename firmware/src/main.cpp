@@ -17,6 +17,20 @@
 #include "SensorQMI8658.hpp"
 #include "qr_code.h"
 #include "ble_link.h"
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
+
+// Bump when a release needs the display flashed again: hosts offer the new
+// image to displays that report a lower number (see scripts/firmware_manifest.py).
+#ifndef FW_VERSION
+#define FW_VERSION 2
+#endif
+
+// A new image from an over-the-air update stays on probation until it has run
+// well for a while (see loop); a crash before that boots the previous image.
+extern "C" bool verifyRollbackLater() { return true; }
 #define XPOWERS_CHIP_AXP2101
 #include "XPowersLib.h"
 
@@ -404,6 +418,7 @@ static void emit(const char *fmt, ...) {
   va_end(ap);
   strcat(msg, "\n");
   Serial.print(msg);
+  Serial.flush();  // otherwise a reply can sit in the USB buffer until the next message
   ble::send(msg);
 }
 static bool hostOnline() { return haveData && (usbPlugged || ble::linked) && !hostBye && millis() - lastRxMs < 25000; }
@@ -796,6 +811,28 @@ static void drawBattery() {
   }
 }
 
+// ---- over-the-air firmware update (host pushes an app image in chunks) ----
+// A flash write disables the cache and interrupts for a moment. An I2C
+// transaction in flight then loses its completion interrupt and the bus hangs
+// for good, so nothing else may use I2C while an update runs: the IMU task
+// pauses (it checks ota.active) and the loop skips touch and power polling.
+struct Ota {
+  bool active = false;
+  uint32_t size = 0, off = 0, lastMs = 0;
+  char want[65] = "";
+  mbedtls_sha256_context sha;
+} ota;
+
+static void drawOta() {
+  int pct = ota.size ? (int)((uint64_t)ota.off * 100 / ota.size) : 0;
+  char buf[24];
+  snprintf(buf, sizeof buf, "%d%%", pct);
+  text(CX, 190, "Updating firmware", u8g2_font_helvB18_tr, C_TEXT, -1);
+  text(CX, 226, "keep the display powered", u8g2_font_helvR14_tr, C_DIM, -1);
+  bar(90, 262, 300, 12, pct, C_OK);
+  text(CX, 316, buf, u8g2_font_helvB18_tr, C_TEXT, -1);
+}
+
 static void drawPairing() {
   char key[8];
   snprintf(key, sizeof key, "%06lu", (unsigned long)ble::passkey);
@@ -810,7 +847,8 @@ static void render() {
   gfx = canvases[drawIdx];
   uint32_t t0 = micros();
   gfx->fillScreen(C_BG);
-  if (ble::passkey) drawPairing();
+  if (ota.active) drawOta();
+  else if (ble::passkey) drawPairing();
   else if (showQrPage()) drawQrPage();
   else if (ntools == 0) drawWaiting();
   else if (page == DETAIL) drawDetail();
@@ -851,10 +889,69 @@ static void readSum(Sum &s, JsonObjectConst o) {
   s.n = o["n"] | 0U;
 }
 
+static void otaFail(const char *why) {
+  if (ota.active) Update.abort();
+  ota.active = false;
+  emit("{\"t\":\"ota\",\"err\":\"%s\"}", why);
+  showToast("update failed");
+}
+
+static void handleOta(JsonDocument &doc) {
+  const char *op = doc["op"] | "";
+  ota.lastMs = millis();
+  lastActivityMs = millis();  // keep the screen on
+  dirty = true;
+  if (!strcmp(op, "begin")) {
+    if (ota.active) Update.abort();
+    ota.active = false;
+    uint32_t size = doc["size"] | 0U;
+    const char *sha = doc["sha"] | "";
+    if (!vbusPresent && batteryPct < 30) return otaFail("battery low");
+    if (!size || strlen(sha) != 64) return otaFail("bad request");
+    ota.size = size;
+    ota.off = 0;
+    ota.active = true;
+    delay(30);  // an IMU read already under way finishes before the first flash write
+    if (!Update.begin(size)) return otaFail("no space");
+    mbedtls_sha256_init(&ota.sha);
+    mbedtls_sha256_starts(&ota.sha, 0);
+    strcpy(ota.want, sha);
+    emit("{\"t\":\"ota\",\"ok\":1,\"off\":0}");
+  } else if (!strcmp(op, "data")) {
+    static uint8_t buf[4608];
+    const char *b64 = doc["b"] | "";
+    size_t n = 0;
+    if (!ota.active || (doc["off"] | 0U) != ota.off) return otaFail("out of sync");
+    if (mbedtls_base64_decode(buf, sizeof buf, &n, (const uint8_t *)b64, strlen(b64)) || !n || ota.off + n > ota.size)
+      return otaFail("bad data");
+    if (Update.write(buf, n) != n) return otaFail("flash write failed");
+    mbedtls_sha256_update(&ota.sha, buf, n);
+    ota.off += n;
+    emit("{\"t\":\"ota\",\"ok\":1,\"off\":%u}", (unsigned)ota.off);
+  } else if (!strcmp(op, "end")) {
+    uint8_t hash[32];
+    char hex[65];
+    if (!ota.active || ota.off != ota.size) return otaFail("incomplete");
+    mbedtls_sha256_finish(&ota.sha, hash);
+    mbedtls_sha256_free(&ota.sha);
+    for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", hash[i]);
+    if (strcasecmp(hex, ota.want)) return otaFail("checksum mismatch");
+    if (!Update.end(true)) return otaFail("image rejected");
+    ota.active = false;
+    emit("{\"t\":\"ota\",\"ok\":1,\"done\":1}");
+    delay(500);  // let the reply out
+    ESP.restart();
+  } else if (!strcmp(op, "abort")) {
+    if (ota.active) Update.abort();
+    ota.active = false;
+  }
+}
+
 static void handleLine(const char *line) {
   JsonDocument doc;
   if (deserializeJson(doc, line)) return;
   const char *type = doc["t"] | "";
+  if (!strcmp(type, "ota")) return handleOta(doc);
   if (!strcmp(type, "bye")) {
     hostBye = true;
     lastActivityMs = millis();  // wake the screen so it is noticed
@@ -911,10 +1008,10 @@ static void handleLine(const char *line) {
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"ble\":\"%s\"}", ntools,
+  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\"}", ntools,
                 ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
                 screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
-                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, ble::name);
+                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, FW_VERSION, ble::name);
   maxDev = 0;
 }
 
@@ -940,9 +1037,14 @@ struct LineBuf {
 
 static void pollHost() {
   static LineBuf usb, air;
+  // One message per call, so the loop gets to redraw between update chunks.
   while (Serial.available())
-    if (usb.push(Serial.read())) usbRxMs = strstr(usb.buf, "\"bye\"") ? 0 : millis();
-  for (int c; (c = ble::read()) >= 0;) air.push(c);
+    if (usb.push(Serial.read())) {
+      usbRxMs = strstr(usb.buf, "\"bye\"") ? 0 : millis();
+      return;
+    }
+  for (int c; (c = ble::read()) >= 0;)
+    if (air.push(c)) return;
 }
 
 // ---- input ----
@@ -1065,6 +1167,10 @@ static void imuTask(void *) {
   bool haveBase = false;
   int settle = 100;
   for (;;) {
+    if (ota.active) {  // see the note above the OTA code
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
     float x, y, z;
     if (imu.getAccelerometer(x, y, z)) {
       float g = sqrtf(x * x + y * y + z * z);
@@ -1121,6 +1227,9 @@ static void pollShake() {
 
 // ---- main ----
 void setup() {
+#ifdef FW_CRASH_TEST
+  abort();  // test build: checks that a bad update rolls back
+#endif
   Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   pinMode(BTN_BOOT, INPUT_PULLUP);
@@ -1156,7 +1265,7 @@ void setup() {
 
   lastActivityMs = millis();
   ble::begin();
-  emit("{\"t\":\"hello\",\"fw\":1,\"ble\":\"%s\"}", ble::name);
+  emit("{\"t\":\"hello\",\"fw\":%d,\"ble\":\"%s\"}", FW_VERSION, ble::name);
 }
 
 void loop() {
@@ -1180,16 +1289,23 @@ void loop() {
     lastActivityMs = millis();
     dirty = true;
   }
-  pollTouch();
+  if (!ota.active) pollTouch();
   pollButton();
   pollShake();
   pollMove();
-  pollPower();
+  if (!ota.active) pollPower();
+
+  if (ota.active && millis() - ota.lastMs > 30000) otaFail("timed out");
+  static bool confirmed = false;
+  if (!confirmed && millis() > 20000) {  // healthy for 20 s: keep this image
+    confirmed = true;
+    esp_ota_mark_app_valid_cancel_rollback();
+  }
 
   static uint32_t lastHello = 0;
   if (!hostOnline() && millis() - lastHello > 5000) {
     lastHello = millis();
-    emit("{\"t\":\"hello\",\"fw\":1,\"ble\":\"%s\"}", ble::name);
+    emit("{\"t\":\"hello\",\"fw\":%d,\"ble\":\"%s\"}", FW_VERSION, ble::name);
   }
 
   if (page == DETAIL && millis() - pageSinceMs > 60000 && millis() - lastActivityMs > 60000) {

@@ -53,10 +53,22 @@ tokenbox update                     # check and install now
 tokenbox service install --no-update   # never check
 ```
 
-Updates cover the host only. The display firmware is not updated over the air:
-when a release changes it, the release notes say so, and you reflash it (see
-below). A host and firmware that are a version apart keep working unless the
-notes say otherwise.
+The display firmware is updated over the air by the same service, over USB or
+Bluetooth. Each release carries a firmware image with a generation number
+(`FW_VERSION` in `firmware/src/main.cpp`); when a release has a higher one than
+the display reports, the service downloads it, checks its SHA-256, sends it to
+the display and the display reboots into it. It only does this while the display
+is on USB power or has at least 50% battery, and the screen shows progress.
+The display checks the image again and keeps the old one until the new one has
+run for 20 seconds, so an image that crashes is rolled back by itself.
+
+```sh
+tokenbox firmware               # flash the newest release's firmware now
+tokenbox firmware --file build/tokenbox.ino.bin   # or a local build
+```
+
+Displays that were flashed before this existed (they report firmware 1) have to
+be flashed over USB once; see below.
 
 ### Data sources
 
@@ -110,12 +122,21 @@ Keep the two scripts' settings in step with `firmware/platformio.ini`.
 
 ### Releasing
 
-Bump `version` in `pyproject.toml`, commit, then tag and push it; running
-services pick it up within 6 hours.
+Bump `version` in `pyproject.toml` (and `FW_VERSION` in `firmware/src/main.cpp`
+if the display needs the new firmware), commit, then tag and push:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
+
+The `release` workflow builds the firmware and publishes a GitHub release with
+`firmware.bin` and `firmware.json`, after checking that the tag matches
+`pyproject.toml`. Running services pick the release up within 6 hours.
+Releases made before the workflow existed have no firmware and are skipped.
+
+To test the update path without a release, build variants and push them with
+`tokenbox firmware --file`: `EXTRA_FLAGS="-DFW_VERSION=3" scripts/flash-arduino.sh --build`,
+or add `-DFW_CRASH_TEST` to check that an image that crashes on startup is rolled back.
 
 ### Board notes
 
@@ -126,5 +147,10 @@ git tag v0.2.0 && git push origin v0.2.0
   high / RTS low (no reset); the flash scripts boot with a watchdog reset.
 - Built against Arduino-ESP32 3.3.5 (pioarduino `55.03.35` for PlatformIO) and
   GFX Library for Arduino 1.7.0.
-- The 16 MB partition table has two app slots (`ota_0`, `ota_1`), so over-the-air
-  firmware updates would fit without repartitioning.
+- The 16 MB partition table has two app slots (`ota_0`, `ota_1`) for over-the-air
+  updates, and the bootloader's app rollback is on.
+- A flash write disables the cache and interrupts for a moment, which can hang an
+  I²C transaction in flight for good. During an update the IMU task pauses and
+  the loop skips touch and power polling.
+- USB replies are flushed after every message; otherwise one can sit in the
+  USB-Serial/JTAG transmit buffer until the next write.
