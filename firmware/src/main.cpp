@@ -1303,15 +1303,40 @@ static void pollButton() {
 }
 
 // Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS;
-// much sooner on battery. Activity = touch, picking the board up / moving it,
-// BOOT/KEY/PWR buttons, new usage.
+// much sooner on battery. On battery only, automatically cut PMU power after
+// SHUTDOWN_OFFLINE_MS (no host) or SHUTDOWN_BATT_MS (BLE idle) so a forgotten
+// unit never drains its LiPo battery dead.
 static const uint32_t DIM_MS = 5UL * 60 * 1000, OFF_MS = 15UL * 60 * 1000;
 static const uint32_t DIM_BATT_MS = 20UL * 1000, OFF_BATT_MS = 45UL * 1000;
+static const uint32_t SHUTDOWN_OFFLINE_MS = 5UL * 60 * 1000;  // 5 min idle offline on battery
+static const uint32_t SHUTDOWN_BATT_MS = 10UL * 60 * 1000;    // 10 min idle even with BLE on battery
 
 static void updateBrightness() {
   uint32_t idle = millis() - lastActivityMs;
   uint32_t dimMs = vbusPresent ? DIM_MS : DIM_BATT_MS, offMs = vbusPresent ? OFF_MS : OFF_BATT_MS;
   bool keepPanelAwake = apps::pomodoro::isRunning() || apps::pomodoro::isCelebrating();
+
+  // Auto power-off on battery so forgetting to hold PWR never drains the battery
+  if (pmuOk && !vbusPresent && !ota.active && !keepPanelAwake) {
+    uint32_t cutMs = hostOnline() ? SHUTDOWN_BATT_MS : SHUTDOWN_OFFLINE_MS;
+    if (idle > cutMs) {
+      bool stillOnBatt = true;
+      if (i2cMux && xSemaphoreTake(i2cMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        stillOnBatt = !pmu.isVbusIn();
+        xSemaphoreGive(i2cMux);
+      }
+      if (stillOnBatt) {
+        audio::setSleeping(true);
+        if (!screenOff) {
+          int cmd = CMD_PANEL_OFF;
+          xQueueSend(flushQ, &cmd, portMAX_DELAY);
+          delay(120);
+        }
+        powerOff();
+      }
+    }
+  }
+
   if (idle > offMs && !keepPanelAwake) {
     if (!screenOff) {
       screenOff = true;
