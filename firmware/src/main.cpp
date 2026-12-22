@@ -1302,42 +1302,37 @@ static void pollButton() {
   wasKey = downKey;
 }
 
-// Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS;
-// much sooner on battery. On battery only, automatically cut PMU power after
-// SHUTDOWN_OFFLINE_MS (no host) or SHUTDOWN_BATT_MS (BLE idle) so a forgotten
-// unit never drains its LiPo battery dead.
-static const uint32_t DIM_MS = 5UL * 60 * 1000, OFF_MS = 15UL * 60 * 1000;
-static const uint32_t DIM_BATT_MS = 20UL * 1000, OFF_BATT_MS = 45UL * 1000;
-static const uint32_t SHUTDOWN_OFFLINE_MS = 5UL * 60 * 1000;  // 5 min idle offline on battery
-static const uint32_t SHUTDOWN_BATT_MS = 10UL * 60 * 1000;    // 10 min idle even with BLE on battery
+// Idle policy: never auto-dim (keeps chosen brightness at all times).
+// On battery: after 10 min completely idle (and no running Pomodoro / OTA),
+// cut power cleanly via AXP2101 PMU so a forgotten box never drains dead.
+// On USB: panel off after 15 min idle to protect AMOLED; wakes instantly on activity.
+static const uint32_t OFF_USB_MS = 15UL * 60 * 1000;
+static const uint32_t SHUTDOWN_BATT_MS = 10UL * 60 * 1000;
 
 static void updateBrightness() {
   uint32_t idle = millis() - lastActivityMs;
-  uint32_t dimMs = vbusPresent ? DIM_MS : DIM_BATT_MS, offMs = vbusPresent ? OFF_MS : OFF_BATT_MS;
   bool keepPanelAwake = apps::pomodoro::isRunning() || apps::pomodoro::isCelebrating();
 
-  // Auto power-off on battery so forgetting to hold PWR never drains the battery
-  if (pmuOk && !vbusPresent && !ota.active && !keepPanelAwake) {
-    uint32_t cutMs = hostOnline() ? SHUTDOWN_BATT_MS : SHUTDOWN_OFFLINE_MS;
-    if (idle > cutMs) {
-      bool stillOnBatt = true;
-      if (i2cMux && xSemaphoreTake(i2cMux, pdMS_TO_TICKS(50)) == pdTRUE) {
-        stillOnBatt = !pmu.isVbusIn();
-        xSemaphoreGive(i2cMux);
+  // Battery: stay at full chosen brightness, then cleanly shut down at 10 min idle
+  if (pmuOk && !vbusPresent && !ota.active && !keepPanelAwake && idle > SHUTDOWN_BATT_MS) {
+    bool stillOnBatt = true;
+    if (i2cMux && xSemaphoreTake(i2cMux, pdMS_TO_TICKS(50)) == pdTRUE) {
+      stillOnBatt = !pmu.isVbusIn();
+      xSemaphoreGive(i2cMux);
+    }
+    if (stillOnBatt) {
+      audio::setSleeping(true);
+      if (!screenOff) {
+        int cmd = CMD_PANEL_OFF;
+        xQueueSend(flushQ, &cmd, portMAX_DELAY);
+        delay(120);
       }
-      if (stillOnBatt) {
-        audio::setSleeping(true);
-        if (!screenOff) {
-          int cmd = CMD_PANEL_OFF;
-          xQueueSend(flushQ, &cmd, portMAX_DELAY);
-          delay(120);
-        }
-        powerOff();
-      }
+      powerOff();
     }
   }
 
-  if (idle > offMs && !keepPanelAwake) {
+  // USB: panel off after 15 min idle (no dimming before that)
+  if (vbusPresent && idle > OFF_USB_MS && !keepPanelAwake) {
     if (!screenOff) {
       screenOff = true;
       audio::setSleeping(true);
@@ -1347,7 +1342,7 @@ static void updateBrightness() {
     }
     return;
   }
-  if (screenOff) {  // wake: panel back on, then redraw at the right brightness
+  if (screenOff) {  // wake: panel back on at full chosen brightness
     screenOff = false;
     audio::setSleeping(false);
     int cmd = CMD_PANEL_ON;
@@ -1355,7 +1350,6 @@ static void updateBrightness() {
     curBright = 0;
   }
   uint8_t target = BRIGHT_LEVELS[brightIdx];
-  if (idle > dimMs) target = min<uint8_t>(target, 40);
   if (target != curBright) {
     pendingBright = target;
     dirty = true;  // the flush task applies it with the next frame
