@@ -231,7 +231,7 @@ static const char *cycleMode() {
   qrOverride = false;
   if (mode != OFF) initSnow();
   if (mode == GLOBE) triggerBlizzard(0.9f, true);
-  return mode == FESTIVE ? "Festive Mode" : mode == GLOBE ? "Snow Globe" : "Classic Mode";
+  return mode == FESTIVE ? "Token Stats" : mode == GLOBE ? "Snow Globe" : "Token (Clean)";
 }
 
 static bool showingGlobe(bool hostUp, bool qrActive) {

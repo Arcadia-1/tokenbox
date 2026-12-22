@@ -1283,12 +1283,12 @@ static void pollButton() {
       } else if (pinStandalone && activeApp == apps::APP_POMODORO) {
         pinStandalone = false;
         xmas::mode = xmas::OFF;
-        showToast("Classic Mode", 1600);
+        showToast("Token (Clean)", 1600);
       } else {
         pinStandalone = false;
         xmas::mode = xmas::FESTIVE;
         xmas::initSnow();
-        showToast("Festive Mode", 1600);
+        showToast("Token Stats", 1600);
       }
     } else {
       xmas::mode = xmas::FESTIVE;
