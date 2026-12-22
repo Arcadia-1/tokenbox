@@ -262,6 +262,30 @@ static void screenGravity(float &gx, float &gy) {
   gy = constrain(ry * 0.34f, -0.42f, 0.42f);
 }
 
+static bool stepSparks(uint32_t dtMs) {
+  uint32_t now = millis();
+  float gx, gy;
+  screenGravity(gx, gy);
+  bool any = false;
+  for (Spark &s : sparks) {
+    if (!s.alive) continue;
+    if (now - s.born >= s.life) { s.alive = false; continue; }
+    s.px = s.x;
+    s.py = s.y;
+    s.x += s.vx * dtMs;
+    s.y += s.vy * dtMs;
+    if (s.kind == 0) {
+      s.vx = s.vx * powf(0.9975f, dtMs) + gx * 0.00055f * dtMs;
+      s.vy = s.vy * powf(0.9975f, dtMs) + gy * 0.00055f * dtMs;
+    } else {
+      s.vx *= powf(0.996f, dtMs);
+      s.vy *= powf(0.996f, dtMs);
+    }
+    any = true;
+  }
+  return any;
+}
+
 static void step(uint32_t dtMs, bool active, bool globeMode) {
   if (!active) return;
   initSnow();
@@ -357,21 +381,7 @@ static void step(uint32_t dtMs, bool active, bool globeMode) {
   if (blizzard < 0.01f) blizzard = 0.0f;
 
   // Update fireworks & sparks (they also bend with real 360° gravity!)
-  for (Spark &s : sparks) {
-    if (!s.alive) continue;
-    if (now - s.born >= s.life) { s.alive = false; continue; }
-    s.px = s.x;
-    s.py = s.y;
-    s.x += s.vx * dtMs;
-    s.y += s.vy * dtMs;
-    if (s.kind == 0) {
-      s.vx = s.vx * powf(0.9975f, dtMs) + gx * 0.00055f * dtMs;
-      s.vy = s.vy * powf(0.9975f, dtMs) + gy * 0.00055f * dtMs;
-    } else {
-      s.vx *= powf(0.996f, dtMs);
-      s.vy *= powf(0.996f, dtMs);
-    }
-  }
+  stepSparks(dtMs);
 
   // Update shooting star
   if (meteor.alive) {
@@ -717,12 +727,12 @@ static void drawGlobePage(bool hostUp) {
   }
 
   // 11. Festive greeting typography
-  text(CX + 1, 422, "Merry Christmas", u8g2_font_helvB24_tr, rgb(0x3E260A), -1);
-  text(CX, 420, "Merry Christmas", u8g2_font_helvB24_tr, rgb(0xFFF6DC), -1);
+  text(CX + 1, 417, "Merry Christmas", u8g2_font_helvB24_tr, rgb(0x3E260A), -1);
+  text(CX, 415, "Merry Christmas", u8g2_font_helvB24_tr, rgb(0xFFF6DC), -1);
   if (hostUp) {
-    text(CX, 448, "tilt & shake  -  tap for fireworks  -  KEY to switch", u8g2_font_helvR10_tr, rgb(0x88AEC8), -1);
+    text(CX, 439, "tilt & shake  -  swipe apps  -  KEY for stats", u8g2_font_helvR10_tr, rgb(0x88AEC8), -1);
   } else {
-    text(CX, 448, "tilt & shake for blizzard  -  tap for setup", u8g2_font_helvR10_tr, rgb(0x88AEC8), -1);
+    text(CX, 439, "swipe for apps  -  tap bottom for setup", u8g2_font_helvR10_tr, rgb(0x88AEC8), -1);
   }
 
   // 12. Foreground snow crystals + magic gold stardust

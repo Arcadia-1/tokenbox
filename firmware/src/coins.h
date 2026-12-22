@@ -94,6 +94,27 @@ static void spawnBurst(int count = 14) {
   audio::playCoinCascade(7);
 }
 
+// Fountain coins from an exact fingertip tap coordinate (for Offline Fortune Box)
+static void spawnAt(int16_t x, int16_t y, int count = 4, int8_t rad = 13, float boost = 1.15f, bool cascade = false) {
+  for (int i = 0; i < count; i++) {
+    spawnOne(x + random(-14, 15), y + random(-10, 11), rad + random(-2, 3), boost);
+  }
+  spawnGlints(x, y, 5);
+  if (cascade) audio::playCoinCascade(5);
+  else audio::playCoinSpawn((uint8_t)rad);
+}
+
+// Massive celebratory coin fountain for Fortune Box shake jackpot
+static void spawnJackpot() {
+  for (int i = 0; i < 26; i++) {
+    int16_t sx = 240 + random(-95, 96);
+    int16_t sy = 250 + random(-35, 36);
+    spawnOne(sx, sy, random(11, 17), 1.45f);
+  }
+  spawnGlints(240, 220, 14);
+  audio::playCoinCascade(6);
+}
+
 static bool step(uint32_t dtMs) {
   bool any = false;
   uint32_t now = millis();

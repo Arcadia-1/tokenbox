@@ -19,6 +19,7 @@
 namespace audio {
 
 static const uint8_t ES8311_ADDR = 0x18;
+static const uint8_t ES7210_ADDR = 0x40;
 static const int PIN_I2S_MCLK = 42;
 static const int PIN_I2S_BCLK = 9;
 static const int PIN_I2S_WS = 45;
@@ -26,6 +27,10 @@ static const int PIN_I2S_DOUT = 8;
 static const int PIN_I2S_DIN = 10;
 static const int PIN_PA_CTRL = 46;
 static const int SAMPLE_RATE = 24000;
+
+static const int FFT_N = 512;
+static const int SPEC_BANDS = 20;
+static const int WAVE_N = 64;
 
 enum ToolPalette : uint8_t {
   PAL_CLAUDE = 0,       // D-major pentatonic
@@ -38,6 +43,8 @@ enum EventType : uint8_t {
   EV_COIN_BOUNCE = 2,
   EV_COIN_CASCADE = 3,
   EV_FIREWORK = 4,
+  EV_POMO_DONE = 5,
+  EV_UI_TICK = 6,
 };
 
 struct Event {
@@ -49,11 +56,23 @@ struct Event {
 static I2SClass i2s;
 static QueueHandle_t q = nullptr;
 static bool ok = false;
+static bool micOk = false;
 static volatile uint8_t volLevel = 0;  // 0 = Soft (default), 1 = Medium, 2 = Muted
 static volatile bool sleeping = false;
+static volatile bool captureMic = false;
 static volatile uint8_t activePalette = PAL_CLAUDE;
 
+// Live spectrum analyzer outputs (written by audioTask, read by render on Core 1)
+static volatile float specBands[SPEC_BANDS] = {0};
+static volatile float specPeaks[SPEC_BANDS] = {0};
+static volatile float specWave[WAVE_N] = {0};
+static volatile float specBeat = 0.0f;
+static volatile float specRms = 0.0f;
+static volatile float micRmsL = 0.0f, micRmsR = 0.0f;
+static volatile uint32_t micFrames = 0;
+
 static int16_t sinTab[256];
+static float hannWin[FFT_N];
 
 static const float SCALES[3][8] = {
     // Claude: warm D5 pentatonic
@@ -180,6 +199,194 @@ static bool initEs8311() {
   esWrite(0x31, 0x00);
   esWrite(0x32, 0x94);  // comfortable warm desktop volume
   return true;
+}
+
+static bool es7210Write(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(ES7210_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+// Initialize onboard ES7210 dual-microphone ADC (I2C 0x40, slave to shared 24kHz MCLK=6.144MHz I2S)
+static bool initEs7210() {
+  if (!es7210Write(0x00, 0xFF)) return false;
+  delay(5);
+  es7210Write(0x00, 0x41);  // exit reset
+  es7210Write(0x01, 0x3F);  // clocks off during config
+  es7210Write(0x09, 0x30);  // state machine init cycle
+  es7210Write(0x0A, 0x30);  // power-up state cycle
+  // Hardware high-pass filters for crisp DC removal on all channels
+  es7210Write(0x23, 0x2A);
+  es7210Write(0x22, 0x0A);
+  es7210Write(0x20, 0x0A);
+  es7210Write(0x21, 0x2A);
+  es7210Write(0x08, 0x00);  // slave mode
+  es7210Write(0x40, 0x43);  // analog power ON, VDDA = 3.3V
+  es7210Write(0x41, 0x70);  // MIC1/2 bias 2.87V
+  es7210Write(0x42, 0x70);  // MIC3/4 bias 2.87V
+  // MCLK / Fs = 256 (6.144MHz / 24kHz): DLL=1, doubler=1, adc_div=1 -> 0xC1
+  es7210Write(0x02, 0xC1);
+  es7210Write(0x07, 0x20);  // OSR = 32
+  es7210Write(0x04, 0x01);  // LRCK_DIVH = 0x01 (256)
+  es7210Write(0x05, 0x00);  // LRCK_DIVL = 0x00
+  // Standard 16-bit I2S, ADC1/2 routed to SDOUT1 (GPIO 10)
+  es7210Write(0x11, 0x60);
+  es7210Write(0x12, 0x00);
+  // Power up MIC1/MIC2 ADC & PGA at +36 dB (0x10 = PGA enable, 0x0D = 36 dB)
+  // Physical dual MEMS mics on Waveshare 2.16" are wired to MIC1 & MIC2 -> SDOUT1
+  es7210Write(0x06, 0x00);
+  es7210Write(0x47, 0x08);
+  es7210Write(0x48, 0x08);
+  es7210Write(0x49, 0xFF);  // MIC3/4 off to save power & minimize crosstalk
+  es7210Write(0x4A, 0xFF);
+  es7210Write(0x4B, 0x00);  // MIC1/2 bias + ADC + PGA ON
+  es7210Write(0x4C, 0xFF);
+  es7210Write(0x43, 0x1D);  // MIC1 +36 dB
+  es7210Write(0x44, 0x1D);  // MIC2 +36 dB
+  es7210Write(0x45, 0x00);
+  es7210Write(0x46, 0x00);
+  es7210Write(0x01, 0x14);  // enable MIC1/2 clocks (bits 0,1,3 = 0)
+  es7210Write(0x40, 0x43);
+  es7210Write(0x00, 0x71);  // sync digital pipeline
+  es7210Write(0x00, 0x41);
+  return true;
+}
+
+// Fast in-place radix-2 Cooley-Tukey FFT (512 pts runs in < 0.4 ms on ESP32-S3 FPU)
+static void fft512(float *re, float *im) {
+  int j = 0;
+  for (int i = 0; i < FFT_N; i++) {
+    if (i < j) {
+      float tr = re[i]; re[i] = re[j]; re[j] = tr;
+      float ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+    int m = FFT_N >> 1;
+    while (m >= 1 && j >= m) { j -= m; m >>= 1; }
+    j += m;
+  }
+  for (int len = 2; len <= FFT_N; len <<= 1) {
+    float ang = -2.0f * PI / (float)len;
+    float wLenRe = cosf(ang), wLenIm = sinf(ang);
+    int half = len >> 1;
+    for (int i = 0; i < FFT_N; i += len) {
+      float wRe = 1.0f, wIm = 0.0f;
+      for (int k = 0; k < half; k++) {
+        int u = i + k, v = u + half;
+        float tRe = re[v] * wRe - im[v] * wIm;
+        float tIm = re[v] * wIm + im[v] * wRe;
+        re[v] = re[u] - tRe;
+        im[v] = im[u] - tIm;
+        re[u] += tRe;
+        im[u] += tIm;
+        float nextRe = wRe * wLenRe - wIm * wLenIm;
+        wIm = wRe * wLenIm + wIm * wLenRe;
+        wRe = nextRe;
+      }
+    }
+  }
+}
+
+static void processMicFrame(const int16_t *stereo, bool mutedFeedback) {
+  static float re[FFT_N], im[FFT_N];
+  static float floorDb[SPEC_BANDS];
+  static float agcSpanDb = 24.0f;
+  static bool floorInit = false;
+
+  // Logarithmic 20-band bin edges over 47 Hz .. 9.3 kHz (@ 24 kHz / 512 = 46.875 Hz/bin)
+  static const uint16_t BAND_EDGES[SPEC_BANDS + 1] = {
+      1, 2, 3, 4, 5, 7, 9, 12, 15, 19, 24, 30, 38, 48, 60, 75, 93, 115, 140, 168, 200
+  };
+
+  float meanL = 0.0f, meanR = 0.0f;
+  for (int i = 0; i < FFT_N; i++) {
+    meanL += stereo[2 * i];
+    meanR += stereo[2 * i + 1];
+  }
+  meanL /= FFT_N;
+  meanR /= FFT_N;
+
+  float sumL = 0.0f, sumR = 0.0f;
+  for (int i = 0; i < FFT_N; i++) {
+    float l = (stereo[2 * i] - meanL) * (1.0f / 32768.0f);
+    float r = (stereo[2 * i + 1] - meanR) * (1.0f / 32768.0f);
+    sumL += l * l;
+    sumR += r * r;
+    float mono = (l + r) * 0.5f;
+    re[i] = mono * hannWin[i];
+    im[i] = 0.0f;
+    if ((i & 7) == 0) {
+      int wi = i >> 3;
+      // Scale waveform gently for clear visible oscillation in normal room speech/music
+      if (wi < WAVE_N) specWave[wi] = specWave[wi] * 0.40f + (mono * 14.0f) * 0.60f;
+    }
+  }
+
+  float rL = sqrtf(sumL / FFT_N);
+  float rR = sqrtf(sumR / FFT_N);
+  micRmsL = micRmsL * 0.7f + rL * 0.3f;
+  micRmsR = micRmsR * 0.7f + rR * 0.3f;
+  float rms = max(rL, rR);
+  micFrames++;
+
+  if (mutedFeedback) {
+    for (int b = 0; b < SPEC_BANDS; b++) {
+      specBands[b] *= 0.85f;
+      specPeaks[b] = max(0.0f, specPeaks[b] - 0.015f);
+    }
+    specBeat *= 0.85f;
+    specRms *= 0.85f;
+    return;
+  }
+
+  fft512(re, im);
+
+  float overDb[SPEC_BANDS];
+  float frameMaxOver = 0.0f;
+  for (int b = 0; b < SPEC_BANDS; b++) {
+    int b0 = BAND_EDGES[b], b1 = BAND_EDGES[b + 1];
+    float acc = 0.0f;
+    for (int k = b0; k < b1; k++) {
+      float m = sqrtf(re[k] * re[k] + im[k] * im[k]) * (2.0f / FFT_N);
+      acc += m * m;
+    }
+    float mag = sqrtf(acc / max(1, b1 - b0));
+    // Logarithmic dBFS scale (matches human hearing & Waveshare MEMS mic dynamic range!)
+    // + subtle treble tilt (+0.35 dB/band) so cymbals & vocals shine alongside bass kicks
+    float db = 20.0f * log10f(mag + 1e-6f) + b * 0.35f;
+
+    if (!floorInit) {
+      floorDb[b] = constrain(db, -92.0f, -52.0f);
+    } else if (db < floorDb[b]) {
+      floorDb[b] = floorDb[b] * 0.90f + db * 0.10f;
+    } else {
+      floorDb[b] = floorDb[b] * 0.9985f + db * 0.0015f;
+    }
+    floorDb[b] = constrain(floorDb[b], -94.0f, -46.0f);
+
+    float ov = max(0.0f, db - (floorDb[b] + 5.0f));
+    overDb[b] = ov;
+    if (ov > frameMaxOver) frameMaxOver = ov;
+  }
+  floorInit = true;
+
+  // Smooth adaptive dynamic range: vibrant for quiet speech (~22dB) AND loud speakers (~42dB)
+  if (frameMaxOver > agcSpanDb) agcSpanDb = agcSpanDb * 0.65f + frameMaxOver * 0.35f;
+  else agcSpanDb = max(22.0f, agcSpanDb * 0.992f);
+
+  float bassAcc = 0.0f;
+  for (int b = 0; b < SPEC_BANDS; b++) {
+    float norm = constrain(overDb[b] / agcSpanDb, 0.0f, 1.0f);
+    norm = powf(norm, 0.80f);
+    float prev = specBands[b];
+    float next = (norm > prev) ? (prev * 0.22f + norm * 0.78f) : (prev * 0.76f + norm * 0.24f);
+    specBands[b] = next;
+    if (next > specPeaks[b]) specPeaks[b] = next;
+    else specPeaks[b] = max(next, specPeaks[b] - 0.015f);
+    if (b < 4) bassAcc += next;
+  }
+  specBeat = specBeat * 0.62f + (bassAcc * 0.25f) * 0.38f;
+  specRms = specRms * 0.75f + rms * 0.25f;
 }
 
 static inline uint32_t hzToInc(float hz) {
@@ -376,6 +583,21 @@ static void handleEvent(const Event &ev) {
       triggerVoice(note, 2.0f, 3.0f, 0.90f, 0.34f, 0.12f, 260.0f, 0.05f, 0.20f, d);
       d += (uint16_t)(SAMPLE_RATE * 0.145f);
     }
+  } else if (ev.type == EV_POMO_DONE) {
+    // Uplifting Japanese glass wind-chime + zen bell celebration fanfare!
+    static const float CHIME[] = {587.33f, 880.00f, 1174.66f, 1318.51f, 1760.00f};
+    uint16_t d = 0;
+    for (int i = 0; i < 5; i++) {
+      float f = CHIME[i];
+      triggerVoice(f, 2.005f, 3.35f, 0.90f, 0.34f, 0.12f, i == 4 ? 520.0f : 280.0f, 0.05f, 0.20f, d,
+                   i == 4 ? 5.5f : 0.0f, i == 4 ? 0.20f : 0.0f, 3.0f);
+      d += (uint16_t)(SAMPLE_RATE * 0.115f);
+    }
+  } else if (ev.type == EV_UI_TICK) {
+    // Gentle wooden/water UI tactile confirmation (param 0 = start/up, 1 = pause/down, 2 = preset)
+    float f = ev.param == 0 ? 783.99f : ev.param == 1 ? 587.33f : 659.25f;
+    float bend = ev.param == 0 ? 1.25f : ev.param == 1 ? 0.85f : 1.12f;
+    triggerVoice(f, 2.0f, 3.0f, 0.90f, 0.18f, 0.05f, 75.0f, 0.04f, 0.20f, 0, 0, 0, 2.0f, bend, 32.0f);
   }
 }
 
@@ -387,32 +609,50 @@ static bool anyVoiceActive() {
 
 static void audioTask(void *) {
   static int16_t pcm[256 * 2];
+  static int16_t rxPcm[FFT_N * 2];
   int silentFlush = 0;
   float lpState = 0.0f;
+  uint32_t micMuteUntilMs = 0;
 
   for (;;) {
     Event ev;
-    if (!anyVoiceActive() && silentFlush == 0) {
-      if (xQueueReceive(q, &ev, portMAX_DELAY) == pdTRUE) {
+    bool needTx = (volLevel < 2 && !sleeping && (anyVoiceActive() || silentFlush > 0));
+    bool needRx = (captureMic && micOk && !sleeping);
+
+    if (!needTx && !needRx) {
+      if (xQueueReceive(q, &ev, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (volLevel < 2 && !sleeping) handleEvent(ev);
       }
+      continue;
     }
+
     while (xQueueReceive(q, &ev, 0) == pdTRUE) {
       if (volLevel < 2 && !sleeping) handleEvent(ev);
     }
 
-    if (volLevel >= 2 || sleeping) {
+    if (sleeping) {
+      for (Voice &v : voices) v.active = false;
+      lpState = 0.0f;
+      if (silentFlush > 0) {
+        memset(pcm, 0, sizeof pcm);
+        i2s.write((uint8_t *)pcm, sizeof pcm);
+        silentFlush = 0;
+      }
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+
+    if (volLevel >= 2 && anyVoiceActive()) {
       for (Voice &v : voices) v.active = false;
       lpState = 0.0f;
       memset(pcm, 0, sizeof pcm);
       i2s.write((uint8_t *)pcm, sizeof pcm);
       silentFlush = 0;
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
     }
 
-    if (anyVoiceActive()) {
+    if (volLevel < 2 && anyVoiceActive()) {
       silentFlush = 4;
+      micMuteUntilMs = millis() + 240;  // avoid self-echo into spectrum bars
       float masterScale = (volLevel == 0) ? 10500.0f : 18500.0f;
       for (int i = 0; i < 256; i++) {
         float mixS = 0.0f;
@@ -464,11 +704,20 @@ static void audioTask(void *) {
         pcm[2 * i + 1] = out;
       }
       i2s.write((uint8_t *)pcm, sizeof pcm);
-    } else if (silentFlush > 0) {
+    } else if (volLevel < 2 && silentFlush > 0) {
       silentFlush--;
       lpState *= 0.5f;
       memset(pcm, 0, sizeof pcm);
       i2s.write((uint8_t *)pcm, sizeof pcm);
+    } else if (captureMic && micOk) {
+      size_t got = 0;
+      i2s_chan_handle_t rx = i2s.rxChan();
+      if (rx && i2s_channel_read(rx, rxPcm, sizeof(rxPcm), &got, 40) == ESP_OK && got == sizeof(rxPcm)) {
+        bool mutedFb = ((int32_t)(micMuteUntilMs - millis()) > 0);
+        processMicFrame(rxPcm, mutedFb);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
     }
   }
 }
@@ -476,6 +725,9 @@ static void audioTask(void *) {
 static bool begin() {
   for (int i = 0; i < 256; i++) {
     sinTab[i] = (int16_t)roundf(sinf(i * (2.0f * PI / 256.0f)) * 32767.0f);
+  }
+  for (int i = 0; i < FFT_N; i++) {
+    hannWin[i] = 0.5f * (1.0f - cosf(2.0f * PI * i / (float)(FFT_N - 1)));
   }
   pinMode(PIN_PA_CTRL, OUTPUT);
   digitalWrite(PIN_PA_CTRL, LOW);
@@ -485,12 +737,13 @@ static bool begin() {
     return false;
   }
   if (!initEs8311()) return false;
+  micOk = initEs7210();
 
   q = xQueueCreate(32, sizeof(Event));
   if (!q) return false;
   ok = true;
   digitalWrite(PIN_PA_CTRL, HIGH);
-  xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 1, nullptr, 1);
+  xTaskCreatePinnedToCore(audioTask, "audio", 6144, nullptr, 1, nullptr, 1);
   return true;
 }
 
@@ -537,6 +790,26 @@ static void playFirework() {
   if (now - lastMs < 420) return;
   lastMs = now;
   push(EV_FIREWORK, 0);
+}
+
+static void playPomoDone() {
+  push(EV_POMO_DONE, 0);
+}
+
+static void playUiTick(uint8_t kind = 0) {
+  static uint32_t lastMs = 0;
+  uint32_t now = millis();
+  if (now - lastMs < 80) return;
+  lastMs = now;
+  push(EV_UI_TICK, kind);
+}
+
+static void setPaletteIdx(uint8_t idx) {
+  activePalette = idx % 3;
+}
+
+static void setMicCapture(bool on) {
+  captureMic = on;
 }
 
 static void setSleeping(bool s) {

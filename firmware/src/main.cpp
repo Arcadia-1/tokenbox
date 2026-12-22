@@ -415,6 +415,10 @@ static const int16_t L = 44, R = 436, CX = 240;
 #include "audio.h"
 #include "christmas.h"
 #include "coins.h"
+#include "apps.h"
+
+apps::StandaloneApp activeApp = apps::APP_GLOBE;
+bool pinStandalone = false;  // stays on chosen standalone app even while host is connected
 
 // Host is "online" until it says bye (service stop / shutdown) or misses
 // 2.5 heartbeats (it sends at least every 10 s).
@@ -515,6 +519,16 @@ bool qrRequested = false;  // shaken while offline: show the QR right away
 static bool showQrPage() {
   return !haveData ||
          (!hostOnline() && (qrRequested || (offlineSinceMs && millis() - offlineSinceMs > QR_AFTER_OFFLINE_MS)));
+}
+
+static bool showingStandalone() {
+  if (pinStandalone) return true;
+  if (!hostOnline() && showQrPage()) {
+    if (xmas::mode == xmas::OFF) return false;
+    if (activeApp == apps::APP_GLOBE && xmas::qrOverride) return false;
+    return true;
+  }
+  return false;
 }
 
 static void drawQrPage() {
@@ -876,8 +890,18 @@ static void render() {
   gfx->fillScreen(C_BG);
   if (ota.active) drawOta();
   else if (ble::passkey) drawPairing();
-  else if (xmas::showingGlobe(hostOnline(), showQrPage())) xmas::drawGlobePage(hostOnline());
-  else if (showQrPage()) drawQrPage();
+  else if (showingStandalone()) {
+    if (activeApp == apps::APP_GLOBE) {
+      xmas::drawGlobePage(hostOnline());
+      apps::drawAppDots(apps::APP_GLOBE);
+    } else if (activeApp == apps::APP_SPECTRUM) {
+      apps::spectrum::draw();
+    } else if (activeApp == apps::APP_FORTUNE) {
+      apps::fortune::draw();
+    } else if (activeApp == apps::APP_POMODORO) {
+      apps::pomodoro::draw();
+    }
+  } else if (showQrPage()) drawQrPage();
   else if (ntools == 0) drawWaiting();
   else {
     if (xmas::mode == xmas::FESTIVE) xmas::drawOverlayBack();
@@ -995,6 +1019,20 @@ static void handleLine(const char *line) {
     showToast(doc["msg"] | "");
     return;
   }
+  if (!strcmp(type, "app")) {
+    int id = doc["id"] | -1;
+    if (id < 0) {
+      pinStandalone = false;
+      xmas::qrOverride = false;
+    } else {
+      activeApp = (apps::StandaloneApp)(id % apps::APP_COUNT);
+      pinStandalone = true;
+      xmas::qrOverride = false;
+    }
+    lastActivityMs = millis();
+    dirty = true;
+    return;
+  }
   if (strcmp(type, "usage") != 0) return;
   hostBye = false;
   qrRequested = false;
@@ -1055,7 +1093,7 @@ static void handleLine(const char *line) {
     for (int i = 0; i < ntools; i++)
       if (!strcmp(tools[i].id, sel)) cur = i;
   } else if (haveData && burstIdx >= 0 && burstIdx != cur && ntools >= 2 && page == TOOL &&
-             !xmas::showingGlobe(hostOnline(), showQrPage()) &&
+             !showingStandalone() &&
              (!lastManualSwipeMs || millis() - lastManualSwipeMs > 15000) &&
              (!lastAutoSwitchMs || millis() - lastAutoSwitchMs > 2500)) {
     // Auto-slide to whichever tool just burned new tokens!
@@ -1070,19 +1108,20 @@ static void handleLine(const char *line) {
     if (haveData) lastActivityMs = millis();
     lastTotal = total;
   }
-  if (!haveData && ntools > 0) {
+  if (!haveData && ntools > 0 && !showingStandalone()) {
     audio::setTool(tools[cur].id);
     coins::spawnBurst(12);  // welcome gold-coin splash on connect
   }
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\"}", ntools,
+  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\",\"mic\":%d,\"mic_l\":%.4f,\"mic_r\":%.4f,\"mic_f\":%u}", ntools,
                 ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG,
                 (float)xmas::axFast, (float)xmas::ayFast, (float)xmas::azFast,
                 moveCount, sqrtf(maxDev),
                 screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
-                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, FW_VERSION, ble::name);
+                pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, FW_VERSION, ble::name,
+                audio::micOk ? 1 : 0, (float)audio::micRmsL, (float)audio::micRmsR, (unsigned)audio::micFrames);
   maxDev = 0;
 }
 
@@ -1134,17 +1173,24 @@ static void onTap(int16_t x, int16_t y) {
     return;
   }
   if (wakeOnly()) return;
-  bool globeNow = xmas::showingGlobe(hostOnline(), showQrPage());
-  if (globeNow) {
-    if (!hostOnline() && y > 410) {
-      xmas::qrOverride = true;  // tap bottom hint while offline -> QR setup page
-    } else {
-      xmas::spawnSparkleBurst(x, y, 24);  // tap anywhere on sky/tree -> instant fireworks!
+  if (showingStandalone()) {
+    if (activeApp == apps::APP_GLOBE) {
+      if (!hostOnline() && y > 406) {
+        xmas::qrOverride = true;  // tap bottom hint while offline -> QR setup page
+      } else {
+        xmas::spawnSparkleBurst(x, y, 24);
+      }
+    } else if (activeApp == apps::APP_SPECTRUM) {
+      apps::spectrum::onTap(x, y);
+    } else if (activeApp == apps::APP_FORTUNE) {
+      apps::fortune::onTap(x, y);
+    } else if (activeApp == apps::APP_POMODORO) {
+      apps::pomodoro::onTap(x, y);
     }
     dirty = true;
     return;
   }
-  if (xmas::mode == xmas::FESTIVE && !hostOnline() && showQrPage() && xmas::qrOverride) {
+  if (!hostOnline() && showQrPage() && xmas::qrOverride) {
     xmas::qrOverride = false;  // QR setup page -> back to Snow Globe
     dirty = true;
     return;
@@ -1158,10 +1204,14 @@ static void onTap(int16_t x, int16_t y) {
   dirty = true;
 }
 
-static void onSwipe(int dir) {  // dir = +1: finger moved left (next tool)
+static void onSwipe(int dir) {  // dir = +1: finger moved left (next page)
   if (wakeOnly()) return;
-  if (xmas::showingGlobe(hostOnline(), showQrPage())) {
-    xmas::triggerBlizzard(0.85f, true);
+  if (showingStandalone() || (!hostOnline() && showQrPage() && xmas::qrOverride)) {
+    xmas::qrOverride = false;
+    activeApp = (apps::StandaloneApp)((activeApp + dir + apps::APP_COUNT) % apps::APP_COUNT);
+    if (!hostOnline() && activeApp != apps::APP_GLOBE) pinStandalone = true;
+    else if (!hostOnline() && activeApp == apps::APP_GLOBE) pinStandalone = false;
+    slideIn(dir);
     dirty = true;
     return;
   }
@@ -1220,7 +1270,33 @@ static void pollButton() {
     dirty = true;
   } else if (!downKey && wasKey && !keyLongFired) {
     lastActivityMs = millis();
-    showToast(xmas::cycleMode(), 1800);
+    xmas::qrOverride = false;
+    if (hostOnline()) {
+      if (!pinStandalone && xmas::mode == xmas::FESTIVE) {
+        pinStandalone = true;
+        activeApp = apps::APP_GLOBE;
+        xmas::triggerBlizzard(0.85f, true);
+        showToast(apps::appName(activeApp), 1600);
+      } else if (pinStandalone && activeApp < apps::APP_POMODORO) {
+        activeApp = (apps::StandaloneApp)(activeApp + 1);
+        showToast(apps::appName(activeApp), 1600);
+      } else if (pinStandalone && activeApp == apps::APP_POMODORO) {
+        pinStandalone = false;
+        xmas::mode = xmas::OFF;
+        showToast("Classic Mode", 1600);
+      } else {
+        pinStandalone = false;
+        xmas::mode = xmas::FESTIVE;
+        xmas::initSnow();
+        showToast("Festive Mode", 1600);
+      }
+    } else {
+      xmas::mode = xmas::FESTIVE;
+      activeApp = (apps::StandaloneApp)((activeApp + 1) % apps::APP_COUNT);
+      pinStandalone = (activeApp != apps::APP_GLOBE);
+      if (activeApp == apps::APP_GLOBE) xmas::triggerBlizzard(0.85f, true);
+      showToast(apps::appName(activeApp), 1600);
+    }
     dirty = true;
   }
   wasKey = downKey;
@@ -1235,7 +1311,8 @@ static const uint32_t DIM_BATT_MS = 20UL * 1000, OFF_BATT_MS = 45UL * 1000;
 static void updateBrightness() {
   uint32_t idle = millis() - lastActivityMs;
   uint32_t dimMs = vbusPresent ? DIM_MS : DIM_BATT_MS, offMs = vbusPresent ? OFF_MS : OFF_BATT_MS;
-  if (idle > offMs) {
+  bool keepPanelAwake = apps::pomodoro::isRunning() || apps::pomodoro::isCelebrating();
+  if (idle > offMs && !keepPanelAwake) {
     if (!screenOff) {
       screenOff = true;
       audio::setSleeping(true);
@@ -1334,12 +1411,22 @@ static void pollShake() {
   if (!shakeEvent) return;
   shakeEvent = false;
   lastActivityMs = millis();
-  if (xmas::mode != xmas::OFF) xmas::triggerBlizzard(1.0f, xmas::showingGlobe(hostOnline(), showQrPage()));
-  if (xmas::showingGlobe(hostOnline(), showQrPage())) {
-    shakeEnergy = 6;
+  if (showingStandalone()) {
+    if (activeApp == apps::APP_GLOBE) {
+      xmas::triggerBlizzard(1.0f, true);
+      shakeEnergy = 6;
+    } else if (activeApp == apps::APP_SPECTRUM) {
+      apps::spectrum::onTap(CX, 240);
+      showToast(apps::spectrum::radialMode ? "Aurora Halo" : "Aurora Bars", 1400);
+    } else if (activeApp == apps::APP_FORTUNE) {
+      apps::fortune::onShake();
+    } else if (activeApp == apps::APP_POMODORO) {
+      apps::pomodoro::onShake();
+    }
     dirty = true;
-    return;  // in Snow Globe mode, shaking triggers a snowstorm + fireworks without launching a terminal
+    return;
   }
+  if (xmas::mode != xmas::OFF) xmas::triggerBlizzard(1.0f, false);
   shakeEnergy = 10;  // shake the screen back
   const char *id = ntools ? tools[cur].id : "claude";
   if (!hostOnline()) {
@@ -1458,20 +1545,46 @@ void loop() {
     dirty = true;
   }
 
+  if (apps::pomodoro::step()) {
+    // Pomodoro just finished: auto-jump to Pomodoro view, wake brightly & celebrate!
+    activeApp = apps::APP_POMODORO;
+    pinStandalone = true;
+    xmas::qrOverride = false;
+    lastActivityMs = millis();
+    dirty = true;
+  }
+
   static uint32_t lastFrame = 0;
   static bool animating = false;
-  bool globeNow = !screenOff && !ota.active && !ble::passkey && xmas::showingGlobe(hostOnline(), showQrPage());
-  bool snowOn = !screenOff && !ota.active && !ble::passkey && xmas::snowActive(hostOnline(), showQrPage());
-  uint32_t frameInterval = animating ? 40 : snowOn ? 55 : 40;
+  bool onStandalone = !screenOff && !ota.active && !ble::passkey && showingStandalone();
+  bool globeNow = onStandalone && activeApp == apps::APP_GLOBE;
+  bool specNow = onStandalone && activeApp == apps::APP_SPECTRUM;
+  bool fortuneNow = onStandalone && activeApp == apps::APP_FORTUNE;
+  bool pomoNow = onStandalone && activeApp == apps::APP_POMODORO;
+  bool snowOn = !screenOff && !ota.active && !ble::passkey &&
+                (globeNow || (!onStandalone && hostOnline() && xmas::mode == xmas::FESTIVE));
+
+  // Only capture live ES7210 mic audio while actually viewing the Aurora Spectrum Analyzer
+  audio::setMicCapture(specNow);
+  if (specNow && vbusPresent && audio::specBeat > 0.25f) lastActivityMs = millis();
+
+  bool liveApp = specNow || fortuneNow || (pomoNow && (apps::pomodoro::isRunning() || apps::pomodoro::isCelebrating()));
+  uint32_t frameInterval = (animating || specNow || fortuneNow) ? 40 : (snowOn || liveApp) ? 55 : 40;
   if (millis() - lastFrame >= frameInterval) {  // ~18-25 fps: never outruns ~45ms QSPI flush
     uint32_t dt = millis() - lastFrame;
     lastFrame = millis();
+    uint32_t cdt = min<uint32_t>(dt, 100);
     bool was = animating;
-    animating = animStep(min<uint32_t>(dt, 100));
+    animating = animStep(cdt);
     animating = animPopup(dt) || animating;
-    animating = coins::step(min<uint32_t>(dt, 100)) || animating;
-    xmas::step(min<uint32_t>(dt, 100), snowOn, globeNow);
-    if (animating || was || snowOn) dirty = true;
+    animating = coins::step(cdt) || animating;
+    if (snowOn) xmas::step(cdt, true, globeNow);
+    else if (fortuneNow || (pomoNow && apps::pomodoro::isCelebrating())) {
+      animating = xmas::stepSparks(cdt) || animating;
+    }
+    if (specNow) apps::spectrum::step(cdt);
+    if (fortuneNow) apps::fortune::step(cdt);
+    if (animating || was || snowOn || liveApp) dirty = true;
   }
 
   updateBrightness();
