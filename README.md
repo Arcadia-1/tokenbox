@@ -20,7 +20,7 @@ Needs [uv](https://docs.astral.sh/uv/) and either macOS or Linux with `systemd`.
    (logging out is often not enough).
 2. **Install the host** and start it at login (display plugged in over USB-C):
    ```sh
-   uv tool install git+https://github.com/otoomey/tokenbox
+   uv tool install git+https://github.com/Arcadia-1/tokenbox
    tokenbox service install
    ```
 3. *(optional)* **Claude plan limits:** add
@@ -113,7 +113,7 @@ Needs a checkout and a USB-C cable; the board shows up as `/dev/cu.usbmodem*`
 (macOS) or `/dev/ttyACM0` (Linux).
 
 ```sh
-git clone https://github.com/otoomey/tokenbox && cd tokenbox
+git clone https://github.com/Arcadia-1/tokenbox && cd tokenbox
 uv sync
 mkdir -p backup && uv run esptool --port /dev/ttyACM0 read-flash 0 ALL backup/factory.bin   # optional: keep the factory firmware
 ```
